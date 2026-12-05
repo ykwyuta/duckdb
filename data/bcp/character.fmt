@@ -1,0 +1,6 @@
+14.0
+4
+1       SQLCHAR             0       12      "\t"     1     id         ""
+2       SQLCHAR             0       50      "\t"     2     name       SQL_Latin1_General_CP1_CI_AS
+3       SQLCHAR             0       24      "\t"     3     created    ""
+4       SQLCHAR             0       41      "\r\n"   4     amount     ""
