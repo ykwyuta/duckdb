@@ -20,6 +20,8 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "utf8proc_wrapper.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 
 namespace duckdb {
