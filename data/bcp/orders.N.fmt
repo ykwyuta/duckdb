@@ -1,0 +1,10 @@
+14.0
+8
+1       SQLINT              0       4       ""   1     order_id                                     ""
+2       SQLNCHAR            2       100     ""   2     customer                                     Japanese_CI_AS
+3       SQLDECIMAL          1       19      ""   3     amount                                       ""
+4       SQLDATETIME         0       8       ""   4     ordered_at                                   ""
+5       SQLBIT              1       1       ""   5     shipped                                      ""
+6       SQLSMALLINT         0       2       ""   6     qty                                          ""
+7       SQLNCHAR            2       200     ""   7     note                                         Japanese_CI_AS
+8       SQLMONEY            0       8       ""   8     price                                        ""

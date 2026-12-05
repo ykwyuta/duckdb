@@ -1,0 +1,207 @@
+# name: test/sql/copy/bcp/read_bcp_format_file.test
+# description: Read SQL Server bcp data files described by a format file
+# group: [bcp]
+
+# native format (-n) of a table with every SQL Server type, exported from SQL Server
+statement ok
+CREATE VIEW all_types AS FROM read_bcp('{DATA_DIR}/bcp/all_types.n.dat', format_file = '{DATA_DIR}/bcp/all_types.n.fmt');
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE all_types);
+----
+id	INTEGER
+b	BOOLEAN
+ti	UTINYINT
+si	SMALLINT
+bi	BIGINT
+r	FLOAT
+f	DOUBLE
+d	DECIMAL(10,2)
+n	DECIMAL(38,10)
+m	DECIMAL(19,4)
+sm	DECIMAL(10,4)
+dt	TIMESTAMP
+sdt	TIMESTAMP
+dd	DATE
+t	TIME
+t3	TIME
+t0	TIME
+dt2	TIMESTAMP
+dt23	TIMESTAMP
+dto	TIMESTAMP WITH TIME ZONE
+dto3	TIMESTAMP WITH TIME ZONE
+g	UUID
+c	VARCHAR
+vc	VARCHAR
+nc	VARCHAR
+nvc	VARCHAR
+bn	BLOB
+vb	BLOB
+vmax	VARCHAR
+nvmax	VARCHAR
+vbmax	BLOB
+x	VARCHAR
+tx	VARCHAR
+ntx	VARCHAR
+img	BLOB
+sv	VARCHAR
+rv	BLOB
+
+query IIIIIIIIIII
+SELECT id, b, ti, si, bi, r, f, d, n, m, sm FROM all_types ORDER BY id;
+----
+1	true	200	-12345	9007199254740993	1.5	3.25	12345678.91	-1234567890123456789012345678.0123456789	922337203685477.5807	-214748.3648
+2	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+3	false	0	32767	-9223372036854775808	-0.25	-1e+100	-0.05	0.0000000000	-1.0000	0.0001
+
+# datetimeoffset values are read in UTC
+query IIIIIIIIIII
+SELECT id, dt, sdt, dd, t, t3, t0, dt2, dt23, dto, dto3 FROM all_types ORDER BY id;
+----
+1	2024-01-15 10:30:00.5	2024-02-29 23:59:00	2024-12-31	13:45:30.123456	13:45:30.123	13:45:30	2001-02-03 04:05:06.789123	2001-02-03 04:05:06.789	2024-06-01 03:00:00.123456+00	2024-06-01 17:00:00.123+00
+2	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+3	1753-01-01 00:00:00	1900-01-01 00:00:00	0001-01-01	00:00:00	23:59:59.999	23:59:59	9999-12-31 23:59:59.999999	0001-01-01 00:00:00	2000-01-01 05:00:00+00	1999-12-31 10:00:00+00
+
+query IIIIIIIII
+SELECT id, g, '[' || c || ']', vc, '[' || nc || ']', nvc, bn, vb, rv FROM all_types ORDER BY id;
+----
+1	6f9619ff-8b86-d011-b42d-00c04fc964ff	[ab   ]	hello	[日本   ]	こんにちは	\xDE\xAD\xBE\xEF	\x01\x02	\x00\x00\x00\x00\x00\x00\x07\xD1
+2	NULL	NULL	NULL	NULL	NULL	NULL	NULL	\x00\x00\x00\x00\x00\x00\x07\xD5
+3	00000000-0000-0000-0000-000000000000	[     ]	(empty)	[     ]	(empty)	\x00\x00\x00\x00	(empty)	\x00\x00\x00\x00\x00\x00\x07\xD6
+
+query IIIIIIIIII
+SELECT id, length(vmax), vmax = repeat('x', 9000), nvmax, vbmax, x, tx, ntx, img, sv FROM all_types ORDER BY id;
+----
+1	9000	true	日本語テキスト 😀	\xCA\xFE	<a>テスト</a>	text value	ntext 値	\x00\xFF	42
+2	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+3	0	false	(empty)	(empty)	(empty)	(empty)	(empty)	(empty)	文字列
+
+# unicode native format (-N) holds the same values
+query I
+SELECT count(*) FROM (
+	FROM all_types
+	EXCEPT
+	FROM read_bcp('{DATA_DIR}/bcp/all_types.N.dat', format_file = '{DATA_DIR}/bcp/all_types.N.fmt')
+);
+----
+0
+
+# character format (-c) holds the values as text, as does unicode character format (-w)
+query IIIIIIIII
+SELECT id, b, f, d, dt, dto, g, bn, sv FROM read_bcp('{DATA_DIR}/bcp/all_types.c.dat', format_file = '{DATA_DIR}/bcp/all_types.c.fmt') ORDER BY id;
+----
+1	1	3.25	12345678.91	2024-01-15 10:30:00.500	2024-06-01 12:00:00.1234567 +09:00	6F9619FF-8B86-D011-B42D-00C04FC964FF	DEADBEEF	42
+2	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+3	0	-1.0E+100	-.05	1753-01-01 00:00:00.000	2000-01-01 00:00:00.0000000 -05:00	00000000-0000-0000-0000-000000000000	00000000	文字列
+
+query I
+SELECT count(*) FROM (
+	FROM read_bcp('{DATA_DIR}/bcp/all_types.c.dat', format_file = '{DATA_DIR}/bcp/all_types.c.fmt')
+	EXCEPT
+	FROM read_bcp('{DATA_DIR}/bcp/all_types.w.dat', format_file = '{DATA_DIR}/bcp/all_types.w.fmt')
+);
+----
+0
+
+# NOT NULL columns are stored without a length prefix
+query IIIIIIIIIIII
+FROM read_bcp('{DATA_DIR}/bcp/not_null.n.dat', format_file = '{DATA_DIR}/bcp/not_null.n.fmt') ORDER BY id;
+----
+1	a	1.5	1900-01-01 00:00:00	true	10	12.3400	0.5	7	2024-01-01	bb25f146-c8af-493e-913f-a730ddd5fb28	東京
+2	bb	-2.5	1753-01-01 12:00:00	false	20000000000	-99.9900	10000000000.0	-7	1999-12-31	cabdcf4d-b69e-408e-b89e-c37be161f23d	大阪
+3	ccc	9999.9	2020-05-17 08:15:30	true	-1	0.0000	-3.5	0	2000-02-29	75392b7c-f4b3-4d28-8762-fc07f98e91b7	(empty)
+
+query I
+SELECT count(*) FROM (
+	FROM read_bcp('{DATA_DIR}/bcp/not_null.n.dat', format_file = '{DATA_DIR}/bcp/not_null.n.fmt')
+	EXCEPT
+	FROM read_bcp('{DATA_DIR}/bcp/not_null.N.dat', format_file = '{DATA_DIR}/bcp/not_null.N.fmt')
+);
+----
+0
+
+# Japanese text in varchar columns is stored in the code page of the collation
+foreach mode n N c w
+
+query III
+FROM read_bcp('{DATA_DIR}/bcp/jp.${mode}.dat', format_file = '{DATA_DIR}/bcp/jp.${mode}.fmt') ORDER BY id;
+----
+1	テスト	メモ
+2	NULL	abc
+3	ｶﾅ漢字	NULL
+
+endloop
+
+# a format file that skips and reorders columns
+query II
+FROM read_bcp('{DATA_DIR}/bcp/jp.n.dat', format_file = '{DATA_DIR}/bcp/jp.skip.fmt');
+----
+メモ	1
+abc	2
+NULL	3
+
+# an XML format file
+query IIIIIIII
+FROM read_bcp('{DATA_DIR}/bcp/orders.n.dat', format_file = '{DATA_DIR}/bcp/orders.n.xml') ORDER BY order_id LIMIT 5;
+----
+1	顧客1	0.37	2023-01-01 00:13:00	true	1	note 1	1.2500
+2	顧客2	0.74	2023-01-01 00:26:00	false	2	note 2	2.5000
+3	顧客3	1.11	2023-01-01 00:39:00	NULL	3	note 3	3.7500
+4	顧客4	1.48	2023-01-01 00:52:00	false	4	note 4	5.0000
+5	顧客5	1.85	2023-01-01 01:05:00	true	5	NULL	6.2500
+
+query I
+SELECT count(*) FROM (
+	FROM read_bcp('{DATA_DIR}/bcp/orders.n.dat', format_file = '{DATA_DIR}/bcp/orders.n.xml')
+	EXCEPT
+	FROM read_bcp('{DATA_DIR}/bcp/orders.n.dat', format_file = '{DATA_DIR}/bcp/orders.n.fmt')
+);
+----
+0
+
+# projections and filters
+query III
+SELECT note, price, order_id FROM read_bcp('{DATA_DIR}/bcp/orders.n.dat', format_file = '{DATA_DIR}/bcp/orders.n.fmt')
+WHERE order_id BETWEEN 9 AND 11 ORDER BY order_id;
+----
+note 9	11.2500	9
+NULL	12.5000	10
+note 11	13.7500	11
+
+query IIII
+SELECT count(*), count(shipped), sum(amount), sum(price) FROM read_bcp('{DATA_DIR}/bcp/orders.N.dat', format_file = '{DATA_DIR}/bcp/orders.N.fmt');
+----
+500	334	46342.50	156562.5000
+
+# COPY FROM
+statement ok
+CREATE TABLE orders (order_id INTEGER, customer VARCHAR, amount DECIMAL(12,2), ordered_at TIMESTAMP, shipped BOOLEAN,
+	qty SMALLINT, note VARCHAR, price DECIMAL(19,4));
+
+statement ok
+COPY orders FROM '{DATA_DIR}/bcp/orders.n.dat' (FORMAT bcp, format_file '{DATA_DIR}/bcp/orders.n.fmt');
+
+query IIII
+SELECT count(*), count(shipped), sum(amount), sum(price) FROM orders;
+----
+500	334	46342.50	156562.5000
+
+statement ok
+CREATE TABLE jp (id INTEGER, name VARCHAR, memo VARCHAR);
+
+statement ok
+COPY jp FROM '{DATA_DIR}/bcp/jp.N.dat' (FORMAT bcp, columns {'id': 'int NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'}, unicode true);
+
+query III
+FROM jp ORDER BY id;
+----
+1	テスト	メモ
+2	NULL	abc
+3	ｶﾅ漢字	NULL
+
+# several files
+query II
+SELECT count(*), bool_and(filename LIKE '%orders.n.dat') FROM read_bcp(['{DATA_DIR}/bcp/orders.n.dat', '{DATA_DIR}/bcp/orders.n.dat'],
+	format_file = '{DATA_DIR}/bcp/orders.n.fmt', filename = true);
+----
+1000	true

@@ -1,0 +1,5 @@
+14.0
+3
+1       SQLINT              0       4       ""   2     id                   ""
+2       SQLCHAR             2       20      ""   0     name                 Japanese_CI_AS
+3       SQLNCHAR            2       40      ""   1     memo                 Japanese_CI_AS

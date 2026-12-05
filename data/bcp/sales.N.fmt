@@ -1,0 +1,11 @@
+14.0
+9
+1       SQLINT              0       4       ""   1     id                                           ""
+2       SQLNCHAR            2       20      ""   2     region                                       Japanese_CI_AS
+3       SQLNCHAR            2       60      ""   3     product                                      Japanese_CI_AS
+4       SQLINT              1       4       ""   4     units                                        ""
+5       SQLDECIMAL          1       19      ""   5     unit_price                                   ""
+6       SQLFLT4             1       4       ""   6     discount                                     ""
+7       SQLDATE             0       3       ""   7     sold_on                                      ""
+8       SQLSMALLINT         1       2       ""   8     rep_id                                       ""
+9       SQLFLT8             1       8       ""   9     total                                        ""

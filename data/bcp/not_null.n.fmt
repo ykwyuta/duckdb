@@ -1,0 +1,14 @@
+14.0
+12
+1       SQLINT              0       4       ""   1     id                           ""
+2       SQLCHAR             2       10      ""   2     name                         Japanese_CI_AS
+3       SQLDECIMAL          1       19      ""   3     amount                       ""
+4       SQLDATETIME         0       8       ""   4     ts                           ""
+5       SQLBIT              1       1       ""   5     flag                         ""
+6       SQLBIGINT           0       8       ""   6     big                          ""
+7       SQLMONEY            0       8       ""   7     price                        ""
+8       SQLFLT8             0       8       ""   8     ratio                        ""
+9       SQLSMALLINT         0       2       ""   9     small                        ""
+10      SQLDATE             0       3       ""   10    d                            ""
+11      SQLUNIQUEID         1       16      ""   11    g                            ""
+12      SQLNCHAR            2       20      ""   12    nm                           Japanese_CI_AS

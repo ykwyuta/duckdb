@@ -20,6 +20,8 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "utf8proc_wrapper.hpp"
 
+#include <map>
+
 namespace duckdb {
 
 namespace {
@@ -132,7 +134,7 @@ struct SQLServerTypeName {
 };
 
 constexpr SQLServerTypeName SQL_SERVER_TYPES[] = {
-    {"bit", BCPType::BIT, 0, 1},
+    {"bit", BCPType::BIT, 1, 1},
     {"tinyint", BCPType::TINYINT, 0, 1},
     {"smallint", BCPType::SMALLINT, 0, 1},
     {"int", BCPType::INT, 0, 1},
@@ -147,28 +149,28 @@ constexpr SQLServerTypeName SQL_SERVER_TYPES[] = {
     {"smallmoney", BCPType::SMALLMONEY, 0, 1},
     {"datetime", BCPType::DATETIME, 0, 1},
     {"smalldatetime", BCPType::SMALLDATETIME, 0, 1},
-    {"date", BCPType::DATE, 1, 1},
-    {"time", BCPType::TIME, 1, 1},
-    {"datetime2", BCPType::DATETIME2, 1, 1},
-    {"datetimeoffset", BCPType::DATETIMEOFFSET, 1, 1},
+    {"date", BCPType::DATE, 0, 1},
+    {"time", BCPType::TIME, 0, 1},
+    {"datetime2", BCPType::DATETIME2, 0, 1},
+    {"datetimeoffset", BCPType::DATETIMEOFFSET, 0, 1},
     {"uniqueidentifier", BCPType::UNIQUEIDENTIFIER, 1, 1},
-    {"char", BCPType::CHAR, 2, 2},
+    {"char", BCPType::CHAR, 0, 2},
     {"varchar", BCPType::CHAR, 2, 2},
     {"text", BCPType::CHAR, 4, 4},
-    {"nchar", BCPType::NCHAR, 2, 2},
+    {"nchar", BCPType::NCHAR, 0, 2},
     {"nvarchar", BCPType::NCHAR, 2, 2},
     {"sysname", BCPType::NCHAR, 2, 2},
     {"ntext", BCPType::NCHAR, 4, 4},
     {"xml", BCPType::NCHAR, 8, 8},
-    {"binary", BCPType::BINARY, 2, 2},
+    {"binary", BCPType::BINARY, 0, 2},
     {"varbinary", BCPType::BINARY, 2, 2},
     {"image", BCPType::BINARY, 4, 4},
-    {"timestamp", BCPType::BINARY, 1, 1},
-    {"rowversion", BCPType::BINARY, 1, 1},
+    {"timestamp", BCPType::BINARY, 2, 2},
+    {"rowversion", BCPType::BINARY, 2, 2},
     {"hierarchyid", BCPType::BINARY, 8, 8},
     {"geometry", BCPType::BINARY, 8, 8},
     {"geography", BCPType::BINARY, 8, 8},
-    {"sql_variant", BCPType::VARIANT, 8, 8},
+    {"sql_variant", BCPType::VARIANT, 4, 4},
 };
 
 constexpr idx_t SNIFF_ROW_LIMIT = 100000;
@@ -216,6 +218,13 @@ idx_t NativeLength(BCPType type) {
 		return 8;
 	case BCPType::DATE:
 		return 3;
+	// bcp always stores time values with 7 fractional digits
+	case BCPType::TIME:
+		return 5;
+	case BCPType::DATETIME2:
+		return 8;
+	case BCPType::DATETIMEOFFSET:
+		return 10;
 	case BCPType::UNIQUEIDENTIFIER:
 		return 16;
 	case BCPType::DECIMAL:
@@ -266,8 +275,9 @@ LogicalType GetColumnType(const BCPColumn &column) {
 	case BCPType::CHAR:
 	case BCPType::NCHAR:
 		return LogicalType::VARCHAR;
-	case BCPType::BINARY:
 	case BCPType::VARIANT:
+		return LogicalType::VARCHAR;
+	case BCPType::BINARY:
 		return LogicalType::BLOB;
 	default:
 		throw InternalException("Unsupported BCPType");
@@ -276,14 +286,18 @@ LogicalType GetColumnType(const BCPColumn &column) {
 
 //! The type a field is decoded into, before it is converted to the type of its column
 LogicalType GetReadType(const BCPField &field, const BCPColumn &column, bool utf8) {
+	if ((field.type == BCPType::CHAR || field.type == BCPType::NCHAR) && column.type == BCPType::BINARY) {
+		// binary values in character format are hexadecimal text
+		return LogicalType::BLOB;
+	}
 	switch (field.type) {
 	case BCPType::CHAR:
 		// text in another encoding is collected as a blob and decoded afterwards
 		return utf8 ? LogicalType::VARCHAR : LogicalType::BLOB;
 	case BCPType::NCHAR:
+	case BCPType::VARIANT:
 		return LogicalType::VARCHAR;
 	case BCPType::BINARY:
-	case BCPType::VARIANT:
 		return LogicalType::BLOB;
 	default:
 		return GetColumnType(column);
@@ -325,6 +339,14 @@ string UnescapeTerminator(const string &input) {
 
 //! Terminators of unicode character fields are stored as UTF-16LE
 string ToUTF16Terminator(const string &terminator) {
+	bool is_utf16 = !terminator.empty() && terminator.size() % 2 == 0;
+	for (idx_t i = 1; i < terminator.size(); i += 2) {
+		is_utf16 = is_utf16 && terminator[i] == '\0';
+	}
+	if (is_utf16) {
+		// format files written by bcp -w spell out the unicode terminator, e.g. "\t\0"
+		return terminator;
+	}
 	string result;
 	for (auto c : terminator) {
 		result += c;
@@ -361,12 +383,12 @@ void VerifyPrecisionAndScale(const BCPColumn &column, const string &source) {
 		auto precision = column.precision.GetIndex();
 		auto scale = column.scale.IsValid() ? column.scale.GetIndex() : 0;
 		if (precision < 1 || precision > Decimal::MAX_WIDTH_DECIMAL || scale > precision) {
-			throw InvalidInputException("read_bcp: invalid decimal precision/scale (%llu, %llu) for column \"%s\" in %s",
-			                            precision, scale, column.name, source);
+			throw InvalidInputException(
+			    "read_bcp: invalid decimal precision/scale (%llu, %llu) for column \"%s\" in %s", precision, scale,
+			    column.name, source);
 		}
 	}
-	if ((column.type == BCPType::TIME || column.type == BCPType::DATETIME2 ||
-	     column.type == BCPType::DATETIMEOFFSET) &&
+	if ((column.type == BCPType::TIME || column.type == BCPType::DATETIME2 || column.type == BCPType::DATETIMEOFFSET) &&
 	    column.scale.IsValid() && column.scale.GetIndex() > 7) {
 		throw InvalidInputException("read_bcp: invalid fractional seconds precision %llu for column \"%s\" in %s",
 		                            column.scale.GetIndex(), column.name, source);
@@ -448,6 +470,11 @@ void ParseSQLServerType(const string &spec, bool unicode, BCPField &field, BCPCo
 	case BCPType::BINARY:
 		if (is_max) {
 			field.prefix_length = 8;
+		} else if (arguments.size() > 1) {
+			throw InvalidInputException("read_bcp: could not parse %s", source);
+		} else if (field.prefix_length == 0) {
+			// char(n), nchar(n) and binary(n) that are NOT NULL are stored as exactly n characters
+			field.length = arguments.empty() ? 1 : ParseIndex(arguments[0], "length", source);
 		}
 		break;
 	default:
@@ -458,7 +485,13 @@ void ParseSQLServerType(const string &spec, bool unicode, BCPField &field, BCPCo
 		column.type = BCPType::NCHAR;
 	}
 	field.type = column.type;
-	field.length = NativeLength(column.type);
+	if (IsCharacterType(column.type)) {
+		if (column.type == BCPType::NCHAR) {
+			field.length *= 2;
+		}
+	} else {
+		field.length = NativeLength(column.type);
+	}
 	VerifyPrecisionAndScale(column, source);
 }
 
@@ -583,8 +616,9 @@ BCPLayout ParseNonXMLFormatFile(const string &content, const string &path) {
 		}
 		layout.fields.push_back(std::move(field));
 	}
-	std::stable_sort(columns.begin(), columns.end(),
-	                 [](const pair<idx_t, BCPColumn> &a, const pair<idx_t, BCPColumn> &b) { return a.first < b.first; });
+	std::stable_sort(
+	    columns.begin(), columns.end(),
+	    [](const pair<idx_t, BCPColumn> &a, const pair<idx_t, BCPColumn> &b) { return a.first < b.first; });
 	for (idx_t i = 0; i < columns.size(); i++) {
 		if (i > 0 && columns[i].first == columns[i - 1].first) {
 			throw InvalidInputException("read_bcp: server column %llu is used by more than one field in %s",
@@ -849,8 +883,8 @@ BCPLayout ParseFormatFile(ClientContext &context, const string &path) {
 		content.append(read_buffer, NumericCast<idx_t>(read));
 	}
 	// format files written by bcp -w/-N may be stored as UTF-16 - only ASCII is used in practice
-	if (content.size() >= 2 && ((uint8_t(content[0]) == 0xFF && uint8_t(content[1]) == 0xFE) ||
-	                            (content.size() > 1 && content[1] == '\0'))) {
+	if (content.size() >= 2 &&
+	    ((uint8_t(content[0]) == 0xFF && uint8_t(content[1]) == 0xFE) || (content.size() > 1 && content[1] == '\0'))) {
 		string narrowed;
 		for (idx_t i = (uint8_t(content[0]) == 0xFF ? 2 : 0); i + 1 < content.size(); i += 2) {
 			narrowed += content[i];
@@ -919,6 +953,20 @@ public:
 		length = field.length;
 		Advance(field.length);
 		return true;
+	}
+
+	//! Makes up to "count" bytes at the start of the file available without consuming them
+	idx_t Peek(idx_t count, const_data_ptr_t &data) {
+		auto available = Ensure(count);
+		data = Ptr();
+		return available;
+	}
+
+	//! Skips the byte order mark bcp -w writes at the start of a file in unicode character format
+	void SkipByteOrderMark() {
+		if (Ensure(2) == 2 && Ptr()[0] == 0xFF && Ptr()[1] == 0xFE) {
+			Advance(2);
+		}
 	}
 
 	string Location() const {
@@ -1079,6 +1127,1629 @@ private:
 };
 
 //===--------------------------------------------------------------------===//
+// Decoding of values
+//===--------------------------------------------------------------------===//
+[[noreturn]] void ThrowLengthMismatch(const BCPColumn &column, idx_t expected, idx_t length,
+                                      const BCPFileReader &reader) {
+	throw InvalidInputException("read_bcp: column \"%s\" expects a value of %llu bytes, but found %llu bytes %s - the "
+	                            "columns or the format file do not match the layout of the data file",
+	                            column.name, expected, length, reader.Location());
+}
+
+void CheckLength(const BCPColumn &column, idx_t expected, idx_t length, const BCPFileReader &reader) {
+	if (length != expected) {
+		ThrowLengthMismatch(column, expected, length, reader);
+	}
+}
+
+//! Reads a little-endian unsigned integer of up to 8 bytes
+uint64_t LoadUnsigned(const_data_ptr_t data, idx_t length) {
+	uint64_t result = 0;
+	for (idx_t i = 0; i < length; i++) {
+		result |= uint64_t(data[i]) << (8 * i);
+	}
+	return result;
+}
+
+//! The number of bytes a time value with the given fractional seconds precision is stored in
+idx_t TimeLength(idx_t scale) {
+	return scale <= 2 ? 3 : scale <= 4 ? 4 : 5;
+}
+
+//! The time of day of a time, datetime2 or datetimeoffset value in microseconds. Without a scale, the scale is the
+//! largest one stored in "length" bytes - bcp always stores 7 digits, whatever the precision of the column is
+int64_t DecodeTime(const_data_ptr_t data, idx_t length, optional_idx scale_p = optional_idx()) {
+	D_ASSERT(length >= 3 && length <= 5);
+	idx_t scale = scale_p.IsValid() ? scale_p.GetIndex() : length == 3 ? 2 : length == 4 ? 4 : 7;
+	auto ticks = int64_t(LoadUnsigned(data, length));
+	if (scale <= 6) {
+		return ticks * Hugeint::Cast<int64_t>(Hugeint::POWERS_OF_TEN[6 - scale]);
+	}
+	return ticks / Hugeint::Cast<int64_t>(Hugeint::POWERS_OF_TEN[scale - 6]);
+}
+
+//! Days since 0001-01-01, as stored by date, datetime2 and datetimeoffset
+date_t DecodeDate(const_data_ptr_t data) {
+	return date_t(Date::FromDate(1, 1, 1).days + int32_t(LoadUnsigned(data, 3)));
+}
+
+//! A datetime2 or datetimeoffset value: the time of day followed by the date
+timestamp_t DecodeDateTime2(const_data_ptr_t data, idx_t time_length, optional_idx scale = optional_idx()) {
+	auto micros = DecodeTime(data, time_length, scale);
+	auto date = DecodeDate(data + time_length);
+	return timestamp_t(int64_t(date.days) * Interval::MICROS_PER_DAY + micros);
+}
+
+//! A datetime value: days since 1900-01-01 and 1/300 seconds since midnight
+timestamp_t DecodeDateTime(const_data_ptr_t data) {
+	int64_t days = Load<int32_t>(data);
+	int64_t ticks = Load<uint32_t>(data + 4);
+	int64_t micros = (ticks * 10000 + 1) / 3;
+	return timestamp_t((Date::FromDate(1900, 1, 1).days + days) * Interval::MICROS_PER_DAY + micros);
+}
+
+//! A smalldatetime value: days since 1900-01-01 and minutes since midnight
+timestamp_t DecodeSmallDateTime(const_data_ptr_t data) {
+	int64_t days = Load<uint16_t>(data);
+	int64_t minutes = Load<uint16_t>(data + 2);
+	return timestamp_t((Date::FromDate(1900, 1, 1).days + days) * Interval::MICROS_PER_DAY +
+	                   minutes * Interval::MICROS_PER_MINUTE);
+}
+
+//! A money value - the high 32 bits are stored first
+int64_t DecodeMoney(const_data_ptr_t data) {
+	uint64_t bits = (uint64_t(Load<uint32_t>(data)) << 32) | uint64_t(Load<uint32_t>(data + 4));
+	int64_t value;
+	memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+
+//! A uniqueidentifier - the first three groups are stored little-endian
+hugeint_t DecodeUUID(const_data_ptr_t data) {
+	data_t bytes[16];
+	const idx_t order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+	for (idx_t i = 0; i < 16; i++) {
+		bytes[i] = data[order[i]];
+	}
+	return UUID::FromBlob(bytes);
+}
+
+//! The sign (1 = positive) and the little-endian magnitude of a decimal, which must fit in an int128
+bool TryDecodeDecimal(const_data_ptr_t data, idx_t length, hugeint_t &result) {
+	if (length < 1 || length > 17) {
+		return false;
+	}
+	uint8_t magnitude[16] = {};
+	memcpy(magnitude, data + 1, length - 1);
+	auto lower = Load<uint64_t>(magnitude);
+	auto upper = Load<uint64_t>(magnitude + 8);
+	if (upper > uint64_t(NumericLimits<int64_t>::Maximum())) {
+		return false;
+	}
+	result = hugeint_t(int64_t(upper), lower);
+	if (data[0] == 0) {
+		result = -result;
+	}
+	return true;
+}
+
+string ToHexString(const_data_ptr_t data, idx_t length) {
+	static constexpr const char *HEX = "0123456789ABCDEF";
+	string result = "0x";
+	for (idx_t i = 0; i < length; i++) {
+		result += HEX[data[i] >> 4];
+		result += HEX[data[i] & 0xF];
+	}
+	return result;
+}
+
+void ConvertUTF16(const_data_ptr_t data, idx_t length, string &result) {
+	D_ASSERT(length % 2 == 0);
+	result.clear();
+	auto append = [&](uint32_t code_point) {
+		if (code_point < 0x80) {
+			result += char(code_point);
+		} else if (code_point < 0x800) {
+			result += char(0xC0 | (code_point >> 6));
+			result += char(0x80 | (code_point & 0x3F));
+		} else if (code_point < 0x10000) {
+			result += char(0xE0 | (code_point >> 12));
+			result += char(0x80 | ((code_point >> 6) & 0x3F));
+			result += char(0x80 | (code_point & 0x3F));
+		} else {
+			result += char(0xF0 | (code_point >> 18));
+			result += char(0x80 | ((code_point >> 12) & 0x3F));
+			result += char(0x80 | ((code_point >> 6) & 0x3F));
+			result += char(0x80 | (code_point & 0x3F));
+		}
+	};
+	constexpr uint32_t REPLACEMENT_CHARACTER = 0xFFFD;
+	for (idx_t i = 0; i + 1 < length; i += 2) {
+		uint32_t unit = Load<uint16_t>(data + i);
+		if (unit >= 0xD800 && unit <= 0xDBFF) {
+			if (i + 3 < length) {
+				uint32_t low = Load<uint16_t>(data + i + 2);
+				if (low >= 0xDC00 && low <= 0xDFFF) {
+					append(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00));
+					i += 2;
+					continue;
+				}
+			}
+			// an unpaired surrogate (allowed in UCS-2 data) cannot be represented in UTF-8
+			append(REPLACEMENT_CHARACTER);
+		} else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+			append(REPLACEMENT_CHARACTER);
+		} else {
+			append(unit);
+		}
+	}
+}
+
+void CheckUTF16Length(const BCPColumn &column, idx_t length, const BCPFileReader &reader) {
+	if (length % 2 != 0) {
+		throw InvalidInputException("read_bcp: column \"%s\" has a unicode value of an odd number of bytes (%llu) %s "
+		                            "- the columns or the format file do not match the layout of the data file",
+		                            column.name, length, reader.Location());
+	}
+}
+
+//! TDS type codes of the base types a sql_variant can hold
+enum class VariantBaseType : uint8_t {
+	GUID = 0x24,
+	DATE = 0x28,
+	TIME = 0x29,
+	DATETIME2 = 0x2A,
+	DATETIMEOFFSET = 0x2B,
+	TINYINT = 0x30,
+	BIT = 0x32,
+	SMALLINT = 0x34,
+	SMALLDATETIME = 0x3A,
+	REAL = 0x3B,
+	MONEY = 0x3C,
+	DATETIME = 0x3D,
+	FLOAT = 0x3E,
+	DECIMAL = 0x6A,
+	NUMERIC = 0x6C,
+	SMALLMONEY = 0x7A,
+	BIGINT = 0x7F,
+	VARBINARY = 0xA5,
+	VARCHAR = 0xA7,
+	BINARY = 0xAD,
+	CHAR = 0xAF,
+	NVARCHAR = 0xE7,
+	NCHAR = 0xEF,
+	INT = 0x38
+};
+
+//! Decodes a sql_variant (base type, property length, properties, value) into its text representation.
+//! Returns false if the value is not a valid sql_variant
+bool TryDecodeVariant(const_data_ptr_t data, idx_t length, string &result) {
+	if (length < 2 || idx_t(2) + data[1] > length) {
+		return false;
+	}
+	auto base_type = VariantBaseType(data[0]);
+	idx_t property_length = data[1];
+	auto properties = data + 2;
+	auto value = data + 2 + property_length;
+	idx_t value_length = length - 2 - property_length;
+	auto expect = [&](idx_t expected_properties, idx_t expected_length) {
+		return property_length == expected_properties && value_length == expected_length;
+	};
+	switch (base_type) {
+	case VariantBaseType::TINYINT:
+		if (!expect(0, 1)) {
+			return false;
+		}
+		result = Value::UTINYINT(value[0]).ToString();
+		return true;
+	case VariantBaseType::BIT:
+		if (!expect(0, 1)) {
+			return false;
+		}
+		result = Value::BOOLEAN(value[0] != 0).ToString();
+		return true;
+	case VariantBaseType::SMALLINT:
+		if (!expect(0, 2)) {
+			return false;
+		}
+		result = Value::SMALLINT(Load<int16_t>(value)).ToString();
+		return true;
+	case VariantBaseType::INT:
+		if (!expect(0, 4)) {
+			return false;
+		}
+		result = Value::INTEGER(Load<int32_t>(value)).ToString();
+		return true;
+	case VariantBaseType::BIGINT:
+		if (!expect(0, 8)) {
+			return false;
+		}
+		result = Value::BIGINT(Load<int64_t>(value)).ToString();
+		return true;
+	case VariantBaseType::REAL:
+		if (!expect(0, 4)) {
+			return false;
+		}
+		result = Value::FLOAT(Load<float>(value)).ToString();
+		return true;
+	case VariantBaseType::FLOAT:
+		if (!expect(0, 8)) {
+			return false;
+		}
+		result = Value::DOUBLE(Load<double>(value)).ToString();
+		return true;
+	case VariantBaseType::MONEY:
+		if (!expect(0, 8)) {
+			return false;
+		}
+		result = Value::DECIMAL(DecodeMoney(value), 19, 4).ToString();
+		return true;
+	case VariantBaseType::SMALLMONEY:
+		if (!expect(0, 4)) {
+			return false;
+		}
+		result = Value::DECIMAL(int64_t(Load<int32_t>(value)), 10, 4).ToString();
+		return true;
+	case VariantBaseType::DATETIME:
+		if (!expect(0, 8)) {
+			return false;
+		}
+		result = Value::TIMESTAMP(DecodeDateTime(value)).ToString();
+		return true;
+	case VariantBaseType::SMALLDATETIME:
+		if (!expect(0, 4)) {
+			return false;
+		}
+		result = Value::TIMESTAMP(DecodeSmallDateTime(value)).ToString();
+		return true;
+	case VariantBaseType::GUID:
+		if (!expect(0, 16)) {
+			return false;
+		}
+		result = Value::UUID(DecodeUUID(value)).ToString();
+		return true;
+	case VariantBaseType::DATE:
+		if (!expect(0, 3)) {
+			return false;
+		}
+		result = Value::DATE(DecodeDate(value)).ToString();
+		return true;
+	case VariantBaseType::TIME:
+	case VariantBaseType::DATETIME2:
+	case VariantBaseType::DATETIMEOFFSET: {
+		if (property_length != 1 || properties[0] > 7) {
+			return false;
+		}
+		idx_t scale = properties[0];
+		auto time_length = TimeLength(scale);
+		if (base_type == VariantBaseType::TIME) {
+			if (value_length != time_length) {
+				return false;
+			}
+			result = Value::TIME(dtime_t(DecodeTime(value, time_length, scale))).ToString();
+		} else if (base_type == VariantBaseType::DATETIME2) {
+			if (value_length != time_length + 3) {
+				return false;
+			}
+			result = Value::TIMESTAMP(DecodeDateTime2(value, time_length, scale)).ToString();
+		} else {
+			if (value_length != time_length + 5) {
+				return false;
+			}
+			auto utc = DecodeDateTime2(value, time_length, scale);
+			auto offset = Load<int16_t>(value + time_length + 3);
+			// shown in the offset it was stored with
+			auto local = Timestamp::ToString(timestamp_t(utc.value + int64_t(offset) * Interval::MICROS_PER_MINUTE));
+			auto sign = offset < 0 ? '-' : '+';
+			auto minutes = offset < 0 ? -offset : offset;
+			result = StringUtil::Format("%s%c%02d:%02d", local, sign, minutes / 60, minutes % 60);
+		}
+		return true;
+	}
+	case VariantBaseType::DECIMAL:
+	case VariantBaseType::NUMERIC: {
+		hugeint_t decimal;
+		if (property_length != 2 || properties[0] < 1 || properties[0] > Decimal::MAX_WIDTH_DECIMAL ||
+		    properties[1] > properties[0] || !TryDecodeDecimal(value, value_length, decimal)) {
+			return false;
+		}
+		result = Value::DECIMAL(decimal, properties[0], properties[1]).ToString();
+		return true;
+	}
+	case VariantBaseType::VARCHAR:
+	case VariantBaseType::CHAR:
+		// collation (5 bytes) and maximum length (2 bytes)
+		if (property_length != 7) {
+			return false;
+		}
+		result = string(const_char_ptr_cast(value), value_length);
+		if (Utf8Proc::Analyze(result.c_str(), result.size()) == UnicodeType::INVALID) {
+			Utf8Proc::MakeValid(&result[0], result.size());
+		}
+		return true;
+	case VariantBaseType::NVARCHAR:
+	case VariantBaseType::NCHAR:
+		if (property_length != 7 || value_length % 2 != 0) {
+			return false;
+		}
+		ConvertUTF16(value, value_length, result);
+		return true;
+	case VariantBaseType::VARBINARY:
+	case VariantBaseType::BINARY:
+		// maximum length (2 bytes)
+		if (property_length != 2) {
+			return false;
+		}
+		result = ToHexString(value, value_length);
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! Decodes the hexadecimal text of a binary value in character format
+bool TryDecodeHex(const char *text, idx_t length, string &result) {
+	if (length >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+		text += 2;
+		length -= 2;
+	}
+	if (length % 2 != 0) {
+		return false;
+	}
+	result.clear();
+	for (idx_t i = 0; i < length; i += 2) {
+		int digits[2];
+		for (idx_t d = 0; d < 2; d++) {
+			auto c = text[i + d];
+			if (c >= '0' && c <= '9') {
+				digits[d] = c - '0';
+			} else if (c >= 'a' && c <= 'f') {
+				digits[d] = c - 'a' + 10;
+			} else if (c >= 'A' && c <= 'F') {
+				digits[d] = c - 'A' + 10;
+			} else {
+				return false;
+			}
+		}
+		result += char(digits[0] * 16 + digits[1]);
+	}
+	return true;
+}
+
+//===--------------------------------------------------------------------===//
+// Inferring the layout of a native data file without a format file
+//===--------------------------------------------------------------------===//
+//! A field layout the inference considers: a length prefix, or (without a prefix) a fixed length
+struct SniffKind {
+	uint8_t prefix_length;
+	uint8_t length;
+};
+
+//! Fields with a prefix, and the sizes NOT NULL fixed-length types are stored in without one
+constexpr SniffKind SNIFF_KINDS[] = {{1, 0}, {2, 0}, {4, 0}, {8, 0}, {0, 4}, {0, 8},
+                                     {0, 1}, {0, 2}, {0, 3}, {0, 5}, {0, 10}};
+constexpr idx_t SNIFF_KIND_COUNT = sizeof(SNIFF_KINDS) / sizeof(SNIFF_KINDS[0]);
+//! The bytes of the file the inference looks at
+constexpr idx_t SNIFF_SAMPLE_BYTES = 1 << 20;
+//! The bytes a candidate layout is checked against while searching
+constexpr idx_t SNIFF_SEARCH_BYTES = 16384;
+//! The layouts the search keeps per position of the first row
+constexpr idx_t SNIFF_STATES_PER_POSITION = 8;
+//! The row lengths the search tries, and the bytes at the start of a row it compares to guess them
+constexpr idx_t SNIFF_ROW_LENGTHS = 32;
+constexpr idx_t SNIFF_ROW_START_BYTES[] = {16, 64};
+//! The weight of the evidence for the types of the values while searching, and the cost of a column
+constexpr double SNIFF_SEARCH_PRIOR = 0.5;
+constexpr double SNIFF_SEARCH_COLUMN_COST = 8.0;
+//! The total length of the rows the search tries
+constexpr idx_t SNIFF_SEARCH_ROW_BYTES = 32768;
+constexpr idx_t SNIFF_MAX_COLUMNS = 1024;
+//! The shortest row of an inferred layout
+constexpr idx_t SNIFF_MIN_ROW_BYTES = 4;
+constexpr idx_t SNIFF_FINAL_CANDIDATES = 16;
+//! The bytes the best layouts are checked against
+constexpr idx_t SNIFF_FINAL_BYTES = 1 << 16;
+//! The evidence for a one-byte prefix that holds the length the column always has
+constexpr double SNIFF_PREFIX1_LENGTH_BITS = 8.0;
+//! The cost of a value in the evidence for the types of the values - fewer, longer values are preferred
+constexpr double SNIFF_VALUE_PRIOR_COST = 6.0;
+//! The most columns of a layout whose neighbours are tried
+constexpr idx_t SNIFF_REFINED_COLUMNS = 128;
+//! The layouts whose neighbours are tried
+constexpr idx_t SNIFF_REFINED_CANDIDATES = 8;
+//! Layouts whose score is this close to the best one are considered as good
+constexpr double SNIFF_SCORE_TOLERANCE = 0.1;
+constexpr double SNIFF_SCORE_MARGIN = 32.0;
+//! The weight of the evidence for the types of the values in the score of a layout
+constexpr double SNIFF_PRIOR_SHARE = 1.0;
+//! The cost of a column in bits - layouts that explain the data with fewer columns are preferred
+constexpr double SNIFF_COLUMN_COST = 4.0;
+//! How quickly the model of a byte position learns from the bytes it sees
+constexpr double SNIFF_PRIOR_WEIGHT = 0.5;
+
+//! The bytes at the start of a text value that tell whether it is text
+constexpr idx_t SNIFF_TEXT_BYTES = 256;
+//! The bytes of a value the search compares between the first and the second row
+constexpr idx_t SNIFF_COMPARED_BYTES = 64;
+
+struct SniffValue {
+	bool is_null = false;
+	//! The bytes of the value - nullptr for a (max) value that is stored in chunks
+	const_data_ptr_t data = nullptr;
+	idx_t length = 0;
+};
+
+enum class SniffParseResult : uint8_t { OK, INVALID, INCOMPLETE };
+
+//! Valid lengths of a value with a one-byte prefix, as bcp writes them: tinyint/bit, smallint, date,
+//! int/real/smallmoney/smalldatetime, time, bigint/float/money/datetime/datetime2, datetimeoffset, uniqueidentifier,
+//! decimal/numeric
+bool IsSniffPrefix1Length(uint64_t length) {
+	switch (length) {
+	case 1:
+	case 2:
+	case 3:
+	case 4:
+	case 5:
+	case 8:
+	case 10:
+	case 16:
+	case 19:
+		return true;
+	default:
+		return false;
+	}
+}
+
+SniffParseResult SniffField(const_data_ptr_t buffer, idx_t size, idx_t &pos, const SniffKind &kind, SniffValue &value) {
+	value = SniffValue();
+	if (kind.prefix_length == 0) {
+		if (pos + kind.length > size) {
+			return SniffParseResult::INCOMPLETE;
+		}
+		value.data = buffer + pos;
+		value.length = kind.length;
+		pos += kind.length;
+		return SniffParseResult::OK;
+	}
+	if (pos + kind.prefix_length > size) {
+		return SniffParseResult::INCOMPLETE;
+	}
+	auto prefix = LoadUnsigned(buffer + pos, kind.prefix_length);
+	pos += kind.prefix_length;
+	auto null_marker =
+	    kind.prefix_length == 8 ? NumericLimits<uint64_t>::Maximum() : (uint64_t(1) << (8 * kind.prefix_length)) - 1;
+	if (prefix == null_marker) {
+		value.is_null = true;
+		return SniffParseResult::OK;
+	}
+	switch (kind.prefix_length) {
+	case 1:
+		if (!IsSniffPrefix1Length(prefix)) {
+			return SniffParseResult::INVALID;
+		}
+		break;
+	case 2:
+		if (prefix > 8000) {
+			return SniffParseResult::INVALID;
+		}
+		break;
+	case 4:
+		if (prefix > NumericLimits<int32_t>::Maximum()) {
+			return SniffParseResult::INVALID;
+		}
+		break;
+	default:
+		if (prefix == NumericLimits<uint64_t>::Maximum() - 1) {
+			// a (max) value of unknown length, stored in chunks
+			while (true) {
+				if (pos + sizeof(uint32_t) > size) {
+					return SniffParseResult::INCOMPLETE;
+				}
+				auto chunk_length = Load<uint32_t>(buffer + pos);
+				pos += sizeof(uint32_t);
+				if (chunk_length == 0) {
+					return SniffParseResult::OK;
+				}
+				if (pos + chunk_length > size) {
+					return SniffParseResult::INCOMPLETE;
+				}
+				value.length += chunk_length;
+				pos += chunk_length;
+			}
+		}
+		if (prefix > NumericLimits<int32_t>::Maximum()) {
+			return SniffParseResult::INVALID;
+		}
+		break;
+	}
+	if (pos + prefix > size) {
+		return SniffParseResult::INCOMPLETE;
+	}
+	value.data = buffer + pos;
+	value.length = prefix;
+	pos += prefix;
+	return SniffParseResult::OK;
+}
+
+bool IsTextControlCharacter(uint32_t c) {
+	return c < 0x20 && c != '\t' && c != '\n' && c != '\r';
+}
+
+//! Whether the bytes are UTF-8 text without control characters
+bool IsUTF8Text(const_data_ptr_t data, idx_t length) {
+	for (idx_t i = 0; i < length; i++) {
+		if (IsTextControlCharacter(data[i]) || data[i] == 0x7F) {
+			return false;
+		}
+	}
+	return Utf8Proc::Analyze(const_char_ptr_cast(data), length) != UnicodeType::INVALID;
+}
+
+//! Whether the bytes are UTF-16LE text without control characters or unpaired surrogates. "ascii_units" counts the
+//! code units that are ASCII characters - text that is mostly ASCII is a strong sign of UTF-16
+bool IsUTF16Text(const_data_ptr_t data, idx_t length, idx_t &ascii_units) {
+	if (length % 2 != 0) {
+		return false;
+	}
+	for (idx_t i = 0; i < length; i += 2) {
+		uint32_t unit = Load<uint16_t>(data + i);
+		if (IsTextControlCharacter(unit) || unit == 0xFFFE || unit == 0xFFFF) {
+			return false;
+		}
+		if (unit >= 0xD800 && unit <= 0xDBFF) {
+			if (i + 3 >= length) {
+				return false;
+			}
+			uint32_t low = Load<uint16_t>(data + i + 2);
+			if (low < 0xDC00 || low > 0xDFFF) {
+				return false;
+			}
+			i += 2;
+			continue;
+		}
+		if (unit >= 0xDC00 && unit <= 0xDFFF) {
+			return false;
+		}
+		if (unit < 0x80) {
+			ascii_units++;
+		}
+	}
+	return true;
+}
+
+//! Whether the time of day stored in 5 bytes (7 fractional digits) is valid
+bool IsValidTime(const_data_ptr_t data) {
+	return LoadUnsigned(data, 5) < uint64_t(Interval::MICROS_PER_DAY) * 10;
+}
+
+//! Whether a date stored as days since 0001-01-01 lies between 1900 and 2100
+bool IsPlausibleDate(const_data_ptr_t data) {
+	auto days = LoadUnsigned(data, 3);
+	return days >= 693595 && days <= 766644;
+}
+
+bool IsValidDateTimeOffset(const_data_ptr_t data) {
+	auto offset = Load<int16_t>(data + 8);
+	return IsValidTime(data) && IsPlausibleDate(data + 5) && offset >= -840 && offset <= 840;
+}
+
+bool IsValidDecimal(const_data_ptr_t data) {
+	auto precision = data[0];
+	auto scale = data[1];
+	hugeint_t value;
+	return precision >= 1 && precision <= Decimal::MAX_WIDTH_DECIMAL && scale <= precision && data[2] <= 1 &&
+	       TryDecodeDecimal(data + 2, 17, value) && (value < 0 ? -value : value) < Hugeint::POWERS_OF_TEN[precision];
+}
+
+//! Loads a little-endian signed integer of 2, 4 or 8 bytes
+int64_t LoadSigned(const_data_ptr_t data, idx_t length) {
+	switch (length) {
+	case 2:
+		return Load<int16_t>(data);
+	case 4:
+		return Load<int32_t>(data);
+	default:
+		return Load<int64_t>(data);
+	}
+}
+
+//! The bits an integer of "length" bytes does not need: small numbers are far more likely than random bytes
+double SmallIntegerBits(int64_t value, idx_t length) {
+	auto magnitude = uint64_t(value < 0 ? ~value : value);
+	idx_t significant = 0;
+	while (magnitude) {
+		significant++;
+		magnitude >>= 1;
+	}
+	return double(8 * length) - double(significant + 1);
+}
+
+//! Whether a fixed-length value is ASCII text, as UTF-8 (step 1) or UTF-16 (step 2)
+bool IsFixedText(const_data_ptr_t data, idx_t length, idx_t step) {
+	if (length % step != 0) {
+		return false;
+	}
+	bool has_letter = false;
+	for (idx_t i = 0; i < length; i += step) {
+		auto c = data[i];
+		if (c < 0x20 || c >= 0x7F || (step == 2 && data[i + 1] != 0)) {
+			return false;
+		}
+		has_letter = has_letter || StringUtil::CharacterIsAlpha(char(c));
+	}
+	return has_letter;
+}
+
+//! Whether a fixed-length value is text: char(n) or nchar(n) NOT NULL
+bool IsFixedText(const_data_ptr_t data, idx_t length) {
+	return IsFixedText(data, length, 1) || IsFixedText(data, length, 2);
+}
+
+//! The number of zero bits at the end of the low "max_bits" bits of the value
+idx_t TrailingZeroBits(uint64_t value, idx_t max_bits) {
+	idx_t bits = 0;
+	while (bits < max_bits && (value & 1) == 0) {
+		value >>= 1;
+		bits++;
+	}
+	return bits;
+}
+
+//! The evidence that an integer is small
+double IntegerBits(const_data_ptr_t data, idx_t length) {
+	return MaxValue<double>(SmallIntegerBits(LoadSigned(data, length), length), 0.0);
+}
+
+//! The evidence that a fixed-length value of the given size has the type it is read as, in bits: how unlikely
+//! random bytes are to look like it. Returns false if no type of that size can hold the bytes
+bool SniffFixedBits(const_data_ptr_t data, idx_t length, double &bits) {
+	bits = 0;
+	switch (length) {
+	case 1:
+		return true;
+	case 2:
+		bits = IntegerBits(data, 2);
+		return true;
+	case 3:
+		// a date between 1900 and 2100
+		bits = IsPlausibleDate(data) ? 7.8 : 0;
+		return true;
+	case 4: {
+		bits = IntegerBits(data, 4);
+		auto float_value = Load<float>(data);
+		if (std::isfinite(float_value) && std::abs(float_value) >= 1e-6 && std::abs(float_value) <= 1e12) {
+			// a number with few significant digits has a mantissa that ends in zeros
+			bits = MaxValue<double>(bits, 3.0 + double(TrailingZeroBits(Load<uint32_t>(data), 23)));
+		}
+		return true;
+	}
+	case 5:
+		if (IsFixedText(data, length)) {
+			// char(5) NOT NULL
+			bits = double(length);
+			return true;
+		}
+		if (!IsValidTime(data)) {
+			return false;
+		}
+		bits = 0.3;
+		return true;
+	case 8: {
+		bits = IntegerBits(data, 8);
+		auto days = Load<int32_t>(data);
+		auto ticks = Load<uint32_t>(data + 4);
+		if (ticks < 25920000 && days >= 0 && days < 73049) {
+			// datetime between 1900 and 2100
+			bits = MaxValue<double>(bits, 23.0);
+		}
+		if (IsValidTime(data) && IsPlausibleDate(data + 5)) {
+			// datetime2 between 1900 and 2100
+			bits = MaxValue<double>(bits, 8.0);
+		}
+		auto high = Load<uint32_t>(data);
+		if (high == 0 || high == NumericLimits<uint32_t>::Maximum()) {
+			// money, which stores the high 32 bits first
+			bits = MaxValue<double>(bits, 31.0 + IntegerBits(data + 4, 4));
+		}
+		auto double_value = Load<double>(data);
+		if (std::isfinite(double_value) && std::abs(double_value) >= 1e-10 && std::abs(double_value) <= 1e15) {
+			bits = MaxValue<double>(bits, 4.5 + double(TrailingZeroBits(Load<uint64_t>(data), 52)));
+		}
+		return true;
+	}
+	case 10:
+		if (IsFixedText(data, length)) {
+			// char(10) or nchar(5) NOT NULL
+			bits = double(length);
+			return true;
+		}
+		if (!IsValidDateTimeOffset(data)) {
+			return false;
+		}
+		bits = 13.0;
+		return true;
+	case 16:
+		return true;
+	case 19:
+		if (!IsValidDecimal(data)) {
+			return false;
+		}
+		bits = 12.0;
+		for (idx_t i = 18; i > 3 && data[i] == 0; i--) {
+			// the unused high bytes of the magnitude
+			bits += 8.0;
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! The evidence that text is text, in bits per character
+double SniffTextBits(const_data_ptr_t data, idx_t length) {
+	// long text is judged by its start - cut at the start of a character
+	idx_t utf8_length = MinValue<idx_t>(length, SNIFF_TEXT_BYTES);
+	while (utf8_length > 0 && utf8_length < length && (data[utf8_length] & 0xC0) == 0x80) {
+		utf8_length--;
+	}
+	idx_t utf16_length = MinValue<idx_t>(length, SNIFF_TEXT_BYTES);
+	if (utf16_length < length) {
+		utf16_length -= utf16_length % 2;
+		if (utf16_length >= 2 && Load<uint16_t>(data + utf16_length - 2) >= 0xD800 &&
+		    Load<uint16_t>(data + utf16_length - 2) <= 0xDBFF) {
+			utf16_length -= 2;
+		}
+	}
+	bool is_utf8 = IsUTF8Text(data, utf8_length);
+	idx_t ascii_units = 0;
+	if (IsUTF16Text(data, utf16_length, ascii_units)) {
+		// a UTF-16 code unit of an ASCII character has a zero high byte
+		auto utf16_bits = 8.0 * double(ascii_units) + 1.0 * double(utf16_length / 2 - ascii_units);
+		if (!is_utf8 || utf16_bits > double(utf8_length)) {
+			return utf16_bits;
+		}
+	}
+	return is_utf8 ? double(utf8_length) : 0;
+}
+
+//! The evidence for a value read as the given kind of field, in bits: how unlikely it is that random bytes look
+//! like it. Returns false if the bytes cannot be a value of that kind
+bool SniffValueBits(const SniffKind &kind, const SniffValue &value, idx_t sample_size, double &bits) {
+	bits = 0;
+	if (kind.prefix_length == 0) {
+		return SniffFixedBits(value.data, value.length, bits);
+	}
+	auto prefix_bits = 8.0 * double(kind.prefix_length);
+	if (value.is_null) {
+		bits = prefix_bits;
+		return true;
+	}
+	if (kind.prefix_length == 1) {
+		// the length of a value of one of the 9 sizes bcp writes
+		if (!SniffFixedBits(value.data, value.length, bits)) {
+			return false;
+		}
+		bits += 4.8;
+		return true;
+	}
+	// a length that fits in the data
+	auto max_length = kind.prefix_length == 2 ? 8001.0 : double(MaxValue<idx_t>(sample_size, 2));
+	bits = MaxValue<double>(prefix_bits - std::log2(max_length), 0.0);
+	if (value.data) {
+		bits += SniffTextBits(value.data, value.length);
+		string variant;
+		if (kind.prefix_length == 4 && TryDecodeVariant(value.data, value.length, variant)) {
+			bits += 10;
+		}
+	}
+	return true;
+}
+
+//! A layout the inference considers: the kinds of the fields of a row
+struct SniffState {
+	vector<uint8_t> kinds;
+	//! The length of the values of each one-byte prefix field - 0 while unknown
+	vector<uint8_t> prefix1_lengths;
+	//! The length of the first row
+	idx_t position = 0;
+	//! How well the layout explains the sample: the bits it saves
+	double score = 0;
+	//! How much the values look like the types they are read as
+	double prior = 0;
+};
+
+//! Checks that one-byte prefix fields always have values of the same length - a column has a single type
+bool CheckPrefix1Length(const SniffKind &kind, const SniffValue &value, uint8_t &known_length) {
+	if (kind.prefix_length != 1 || value.is_null) {
+		return true;
+	}
+	if (known_length == 0) {
+		known_length = NumericCast<uint8_t>(value.length);
+		return true;
+	}
+	return known_length == value.length;
+}
+
+//! The sample of the file the inference looks at, and the code length of each byte value in it
+struct SniffSample {
+	SniffSample(const_data_ptr_t buffer_p, idx_t size_p, bool at_end_p)
+	    : buffer(buffer_p), size(size_p), at_end(at_end_p) {
+		idx_t counts[256] = {};
+		for (idx_t i = 0; i < size; i++) {
+			counts[buffer[i]]++;
+		}
+		for (idx_t b = 0; b < 256; b++) {
+			probability[b] = (double(counts[b]) + 0.5) / (double(size) + 128.0);
+			code_length[b] = -std::log2(probability[b]);
+		}
+	}
+
+	const_data_ptr_t buffer;
+	idx_t size;
+	bool at_end;
+	//! How often each byte value occurs in the sample
+	double probability[256];
+	double code_length[256];
+};
+
+//! Predicts the bytes at one position of a row (or of the text of a column). It mixes the byte frequencies of the
+//! whole sample with the frequencies seen at this position, weighted by how well each predicted the bytes so far
+struct SniffByteModel {
+	uint32_t total = 0;
+	double sample_weight = 0;
+	double position_weight = 0;
+
+	//! Returns the code length of the byte in bits, and learns from it. "counts" holds the 256 counts of the model
+	double Code(const SniffSample &sample, uint32_t *counts, uint8_t byte) {
+		auto sample_probability = sample.probability[byte];
+		auto position_probability =
+		    (double(counts[byte]) + SNIFF_PRIOR_WEIGHT * sample_probability) / (double(total) + SNIFF_PRIOR_WEIGHT);
+		auto sample_share = 1.0 / (1.0 + std::exp2(position_weight - sample_weight));
+		auto probability = sample_share * sample_probability + (1.0 - sample_share) * position_probability;
+		sample_weight += std::log2(sample_probability);
+		position_weight += std::log2(position_probability);
+		auto max_weight = MaxValue<double>(sample_weight, position_weight);
+		sample_weight -= max_weight;
+		position_weight -= max_weight;
+		counts[byte]++;
+		total++;
+		return -std::log2(probability);
+	}
+};
+
+//! Predicts the byte at one position of a row from the byte at that position in the previous row
+struct SniffCopyModel {
+	uint32_t equal = 0;
+	uint32_t total = 0;
+	int32_t previous = -1;
+
+	//! Returns the code length of the byte in bits, and learns from it
+	double Code(const SniffSample &sample, uint8_t byte) {
+		double probability = sample.probability[byte];
+		if (previous >= 0) {
+			auto copy_probability = (double(equal) + 0.5) / (double(total) + 1.0);
+			probability *= 1.0 - copy_probability;
+			if (byte == previous) {
+				probability += copy_probability;
+				equal++;
+			}
+			total++;
+		}
+		previous = byte;
+		return -std::log2(probability);
+	}
+};
+
+//! Reads the sample with the given layout, and scores how well the layout explains it: the bits it saves over
+//! coding the bytes by their frequency alone. Every byte position of a row has its own model, so a layout that
+//! aligns the values of a column across rows explains the data best. Returns false if the data does not fit
+bool ValidateSniffLayout(const SniffSample &sample, const SniffState &state, idx_t max_bytes, double &score,
+                         double &prior, idx_t &first_row_length) {
+	prior = 0;
+	first_row_length = 0;
+	auto &buffer = sample.buffer;
+	auto columns = state.kinds.size();
+	auto prefix1_lengths = state.prefix1_lengths;
+	// the models of the bytes of the fixed-length values and the prefixes of each column
+	vector<idx_t> model_offsets;
+	idx_t model_count = 0;
+	for (idx_t c = 0; c < columns; c++) {
+		auto &kind = SNIFF_KINDS[state.kinds[c]];
+		model_offsets.push_back(model_count);
+		// a value with a one-byte prefix has at most 19 bytes; text has two models, for odd and even bytes
+		model_count += kind.prefix_length == 0 ? kind.length : kind.prefix_length == 1 ? 20 : kind.prefix_length + 2;
+	}
+	vector<SniffByteModel> models(model_count);
+	vector<SniffCopyModel> copy_models(model_count);
+	vector<uint32_t> counts(model_count * 256);
+	double saved_bits = 0;
+	idx_t position = 0;
+	idx_t rows = 0;
+	SniffValue value;
+	while (position < sample.size && position < max_bytes) {
+		auto row_start = position;
+		double row_bits = 0;
+		bool incomplete = false;
+		for (idx_t c = 0; c < columns; c++) {
+			auto &kind = SNIFF_KINDS[state.kinds[c]];
+			auto field_start = position;
+			auto result = SniffField(buffer, sample.size, position, kind, value);
+			if (result == SniffParseResult::INVALID) {
+				return false;
+			}
+			if (result == SniffParseResult::INCOMPLETE) {
+				incomplete = true;
+				break;
+			}
+			if (!CheckPrefix1Length(kind, value, prefix1_lengths[c])) {
+				return false;
+			}
+			double value_bits;
+			if (!SniffValueBits(kind, value, sample.size, value_bits)) {
+				return false;
+			}
+			if (kind.prefix_length == 1 && !value.is_null) {
+				// the length is the one the column always has
+				value_bits += SNIFF_PREFIX1_LENGTH_BITS;
+			}
+			prior += value_bits - SNIFF_VALUE_PRIOR_COST;
+			auto model = models.data() + model_offsets[c];
+			idx_t aligned_bytes = kind.prefix_length <= 1 ? position - field_start : kind.prefix_length;
+			for (idx_t i = field_start; i < position; i++) {
+				auto byte = buffer[i];
+				auto offset = i - field_start;
+				if (offset < aligned_bytes) {
+					row_bits += sample.code_length[byte] - copy_models[model_offsets[c] + offset].Code(sample, byte);
+					continue;
+				}
+				auto model_index = aligned_bytes + offset % 2;
+				auto counts_ptr = counts.data() + (model_offsets[c] + model_index) * 256;
+				row_bits += sample.code_length[byte] - model[model_index].Code(sample, counts_ptr, byte);
+			}
+		}
+		if (incomplete) {
+			// the sample ends in the middle of a row - fine, unless that is the end of the file
+			if (sample.at_end) {
+				return false;
+			}
+			break;
+		}
+		if (position == row_start) {
+			return false;
+		}
+		saved_bits += row_bits;
+		if (rows == 0) {
+			first_row_length = position;
+		}
+		rows++;
+	}
+	if (rows == 0) {
+		return false;
+	}
+	score = saved_bits - SNIFF_COLUMN_COST * double(columns);
+	return true;
+}
+
+//! Per column statistics that determine the SQL Server type of an inferred column
+struct SniffColumnStats {
+	idx_t values = 0;
+	idx_t length = 0;
+	// fixed-length types
+	bool all_bit = true;
+	bool all_char = true;
+	bool all_nchar = true;
+	bool all_small_int = true;
+	bool all_real = true;
+	bool all_smalldatetime = true;
+	bool smalldatetime_has_time = false;
+	bool all_datetime2 = true;
+	bool all_datetime = true;
+	bool datetime_has_time = false;
+	bool all_datetime_dates = true;
+	bool all_money = true;
+	bool money_has_low = false;
+	bool all_double = true;
+	bool all_small_bigint = true;
+	uint8_t precision = 0;
+	uint8_t scale = 0;
+	// variable-length types
+	bool all_utf8 = true;
+	bool all_utf16 = true;
+	bool all_variant = true;
+	bool has_control = false;
+	idx_t utf16_units = 0;
+	idx_t utf16_ascii_units = 0;
+
+	void Update(const SniffKind &kind, const SniffValue &value) {
+		if (value.is_null) {
+			return;
+		}
+		values++;
+		if (kind.prefix_length >= 2) {
+			UpdateText(kind, value);
+			return;
+		}
+		length = value.length;
+		auto data = value.data;
+		all_char = all_char && IsFixedText(data, value.length, 1);
+		all_nchar = all_nchar && IsFixedText(data, value.length, 2);
+		switch (value.length) {
+		case 1:
+			all_bit = all_bit && data[0] <= 1;
+			break;
+		case 4: {
+			auto int_value = Load<int32_t>(data);
+			auto float_value = Load<float>(data);
+			all_small_int = all_small_int && int_value > -(1 << 24) && int_value < (1 << 24);
+			all_real = all_real && std::isfinite(float_value) &&
+			           (float_value == 0 || (std::abs(float_value) >= 1e-7 && std::abs(float_value) <= 1e15));
+			auto days = Load<uint16_t>(data);
+			auto minutes = Load<uint16_t>(data + 2);
+			all_smalldatetime = all_smalldatetime && minutes < 1440 && days >= 25567;
+			smalldatetime_has_time = smalldatetime_has_time || minutes > 0;
+			break;
+		}
+		case 8: {
+			auto int_value = Load<int64_t>(data);
+			auto double_value = Load<double>(data);
+			all_small_bigint = all_small_bigint && int_value > -(int64_t(1) << 40) && int_value < (int64_t(1) << 40);
+			all_double = all_double && std::isfinite(double_value) &&
+			             (double_value == 0 || (std::abs(double_value) >= 1e-10 && std::abs(double_value) <= 1e15));
+			all_datetime2 = all_datetime2 && IsValidTime(data) && IsPlausibleDate(data + 5);
+			auto days = Load<int32_t>(data);
+			auto ticks = Load<uint32_t>(data + 4);
+			all_datetime = all_datetime && ticks < 25920000 && days >= -53690 && days <= 2958463;
+			all_datetime_dates = all_datetime_dates && days >= 25567 && days < 73049;
+			datetime_has_time = datetime_has_time || ticks > 0;
+			auto high = Load<uint32_t>(data);
+			all_money = all_money && (high == 0 || high == NumericLimits<uint32_t>::Maximum());
+			money_has_low = money_has_low || Load<uint32_t>(data + 4) != 0;
+			break;
+		}
+		case 19:
+			precision = MaxValue<uint8_t>(precision, data[0]);
+			scale = MaxValue<uint8_t>(scale, data[1]);
+			break;
+		default:
+			break;
+		}
+	}
+
+	void UpdateText(const SniffKind &kind, const SniffValue &value) {
+		if (!value.data) {
+			return;
+		}
+		all_utf8 = all_utf8 && IsUTF8Text(value.data, value.length);
+		idx_t ascii_units = 0;
+		if (all_utf16 && IsUTF16Text(value.data, value.length, ascii_units)) {
+			utf16_units += value.length / 2;
+			utf16_ascii_units += ascii_units;
+		} else {
+			all_utf16 = false;
+		}
+		string variant;
+		all_variant = all_variant && kind.prefix_length == 4 && TryDecodeVariant(value.data, value.length, variant);
+		for (idx_t i = 0; i < value.length && !has_control; i++) {
+			has_control = IsTextControlCharacter(value.data[i]);
+		}
+	}
+
+	//! The SQL Server type of the column
+	string GetType(const SniffKind &kind, bool utf8) const {
+		string not_null = kind.prefix_length == 0 ? " NOT NULL" : "";
+		if (kind.prefix_length >= 2) {
+			// text that is mostly ASCII in UTF-16 cannot be confused with UTF-8 text
+			bool is_nchar = values > 0 && all_utf16 && (!all_utf8 || utf16_ascii_units * 2 >= utf16_units);
+			bool is_char = values == 0 || all_utf8 || (!utf8 && !has_control);
+			if (kind.prefix_length == 4 && values > 0 && all_variant) {
+				return "sql_variant";
+			}
+			string suffix = kind.prefix_length == 8 ? "(max)" : "";
+			if (is_nchar) {
+				return kind.prefix_length == 2 ? "nvarchar(4000)" : kind.prefix_length == 4 ? "ntext" : "nvarchar(max)";
+			}
+			if (is_char) {
+				return kind.prefix_length == 2 ? "varchar(8000)" : kind.prefix_length == 4 ? "text" : "varchar(max)";
+			}
+			return kind.prefix_length == 2 ? "varbinary(8000)" : kind.prefix_length == 4 ? "image" : "varbinary(max)";
+		}
+		auto value_length = kind.prefix_length == 0 ? kind.length : length;
+		if (kind.prefix_length == 0 && values > 0 && value_length > 1) {
+			if (all_nchar) {
+				return StringUtil::Format("nchar(%d) NOT NULL", value_length / 2);
+			}
+			if (all_char) {
+				return StringUtil::Format("char(%d) NOT NULL", value_length);
+			}
+		}
+		switch (value_length) {
+		case 0:
+			// a column that is always NULL - its type cannot be told
+			return "int";
+		case 1:
+			// bit is always stored with a prefix
+			return kind.prefix_length == 1 && all_bit ? "bit" : "tinyint" + not_null;
+		case 2:
+			return "smallint" + not_null;
+		case 3:
+			return "date" + not_null;
+		case 4:
+			if (all_real && !all_small_int) {
+				return "real" + not_null;
+			}
+			if (all_smalldatetime && smalldatetime_has_time) {
+				return "smalldatetime" + not_null;
+			}
+			return "int" + not_null;
+		case 5:
+			return "time" + not_null;
+		case 8:
+			if (all_datetime2) {
+				return "datetime2" + not_null;
+			}
+			if (all_datetime && all_datetime_dates) {
+				return "datetime" + not_null;
+			}
+			if (all_money && money_has_low) {
+				return "money" + not_null;
+			}
+			if (all_datetime && datetime_has_time) {
+				return "datetime" + not_null;
+			}
+			if (all_double && !all_small_bigint) {
+				return "float" + not_null;
+			}
+			return "bigint" + not_null;
+		case 10:
+			return "datetimeoffset" + not_null;
+		case 16:
+			return "uniqueidentifier";
+		case 19:
+			return StringUtil::Format("decimal(%d,%d)", MaxValue<uint8_t>(precision, 1), scale);
+		default:
+			throw InternalException("read_bcp: unexpected inferred field length");
+		}
+	}
+};
+
+//! The row lengths that are worth searching: the offsets at which the bytes of the file repeat the bytes it starts
+//! with. Rows that start with the same columns look alike
+vector<idx_t> SniffRowLengths(const SniffSample &sample) {
+	vector<idx_t> result;
+	if (sample.at_end && sample.size <= SNIFF_SEARCH_BYTES) {
+		// a file with a single row
+		result.push_back(sample.size);
+	}
+	auto max_length = MinValue<idx_t>(sample.size, SNIFF_SEARCH_BYTES);
+	// compare a few bytes, which tells rows apart that start with the same values, and more bytes, which tells
+	// rows apart that start with different values but have the same structure
+	for (auto compared_bytes : SNIFF_ROW_START_BYTES) {
+		vector<pair<double, idx_t>> scores;
+		for (idx_t row_length = 1; row_length < max_length; row_length++) {
+			double score = 0;
+			for (idx_t i = 0; i < compared_bytes && row_length + i < sample.size; i++) {
+				auto byte = sample.buffer[i];
+				score += byte == sample.buffer[row_length + i] ? sample.code_length[byte] : -1.0;
+			}
+			scores.emplace_back(score, row_length);
+		}
+		std::stable_sort(scores.begin(), scores.end(),
+		                 [](const pair<double, idx_t> &a, const pair<double, idx_t> &b) { return a.first > b.first; });
+		for (idx_t i = 0; i < scores.size() && i < SNIFF_ROW_LENGTHS; i++) {
+			if (std::find(result.begin(), result.end(), scores[i].second) == result.end()) {
+				result.push_back(scores[i].second);
+			}
+		}
+	}
+	return result;
+}
+
+//! A layout being searched: the columns that read the start of both the first and the second row
+struct SniffRowPairState {
+	vector<uint8_t> kinds;
+	vector<uint8_t> prefix1_lengths;
+	idx_t first_position = 0;
+	idx_t second_position = 0;
+	double bits = 0;
+};
+
+//! The values of each kind at each position of the start of the sample, which the search reads many times
+class SniffFieldCache {
+public:
+	struct Field {
+		bool valid = false;
+		bool is_null = false;
+		idx_t end = 0;
+		idx_t length = 0;
+		double bits = 0;
+	};
+
+	explicit SniffFieldCache(const SniffSample &sample_p)
+	    : sample(sample_p), limit(MinValue<idx_t>(sample.size, 2 * SNIFF_SEARCH_BYTES)),
+	      fields(limit * SNIFF_KIND_COUNT), known(limit * SNIFF_KIND_COUNT, false) {
+	}
+
+	//! The field of the given kind at the position - not valid if it cannot be read
+	const Field &Get(idx_t position, idx_t kind_index) {
+		if (position >= limit) {
+			Read(position, kind_index, scratch);
+			return scratch;
+		}
+		auto index = position * SNIFF_KIND_COUNT + kind_index;
+		if (!known[index]) {
+			Read(position, kind_index, fields[index]);
+			known[index] = true;
+		}
+		return fields[index];
+	}
+
+private:
+	void Read(idx_t position, idx_t kind_index, Field &field) {
+		auto &kind = SNIFF_KINDS[kind_index];
+		SniffValue value;
+		field = Field();
+		if (SniffField(sample.buffer, sample.size, position, kind, value) != SniffParseResult::OK ||
+		    !SniffValueBits(kind, value, sample.size, field.bits)) {
+			return;
+		}
+		field.valid = true;
+		field.is_null = value.is_null;
+		field.end = position;
+		field.length = value.length;
+	}
+
+private:
+	const SniffSample &sample;
+	idx_t limit;
+	vector<Field> fields;
+	vector<bool> known;
+	Field scratch;
+};
+
+//! Checks that one-byte prefix fields always have values of the same length
+bool CheckPrefix1Length(const SniffKind &kind, const SniffFieldCache::Field &field, uint8_t &known_length) {
+	SniffValue value;
+	value.is_null = field.is_null;
+	value.length = field.length;
+	return CheckPrefix1Length(kind, value, known_length);
+}
+
+//! Searches the layouts that read exactly "row_length" bytes as the first row, and can read the row that follows
+void SearchRowLayouts(const SniffSample &sample, SniffFieldCache &cache, idx_t row_length,
+                      vector<SniffState> &candidates) {
+	bool has_second_row = row_length < sample.size;
+	std::map<idx_t, vector<SniffRowPairState>> frontier;
+	frontier[0].emplace_back();
+	frontier.begin()->second.back().second_position = row_length;
+	while (!frontier.empty()) {
+		auto entry = frontier.begin();
+		auto states = std::move(entry->second);
+		frontier.erase(entry);
+		for (auto &state : states) {
+			if (state.first_position == row_length) {
+				SniffState candidate;
+				candidate.kinds = state.kinds;
+				candidates.push_back(std::move(candidate));
+				continue;
+			}
+			if (state.kinds.size() >= SNIFF_MAX_COLUMNS) {
+				continue;
+			}
+			for (idx_t k = 0; k < SNIFF_KIND_COUNT; k++) {
+				auto &kind = SNIFF_KINDS[k];
+				auto &first_field = cache.Get(state.first_position, k);
+				if (!first_field.valid || first_field.end > row_length) {
+					continue;
+				}
+				auto first_position = first_field.end;
+				auto second_position = state.second_position;
+				uint8_t prefix1_length = 0;
+				CheckPrefix1Length(kind, first_field, prefix1_length);
+				double bits = first_field.bits;
+				double total_bits = state.bits + SNIFF_SEARCH_PRIOR * bits - SNIFF_SEARCH_COLUMN_COST;
+				if (has_second_row) {
+					auto &second_field = cache.Get(state.second_position, k);
+					if (!second_field.valid || !CheckPrefix1Length(kind, second_field, prefix1_length)) {
+						continue;
+					}
+					second_position = second_field.end;
+					bits = second_field.bits;
+					total_bits += SNIFF_SEARCH_PRIOR * bits;
+					// the bytes of a column are alike in consecutive rows
+					auto first_bytes = sample.buffer + state.first_position;
+					auto second_bytes = sample.buffer + state.second_position;
+					auto compared =
+					    MinValue<idx_t>(first_position - state.first_position, second_position - state.second_position);
+					compared = MinValue<idx_t>(compared, SNIFF_COMPARED_BYTES);
+					for (idx_t i = 0; i < compared; i++) {
+						auto byte = first_bytes[i];
+						total_bits += byte == second_bytes[i] ? sample.code_length[byte] - 1.0 : -1.0;
+					}
+				}
+				SniffRowPairState new_state;
+				new_state.kinds = state.kinds;
+				new_state.kinds.push_back(NumericCast<uint8_t>(k));
+				new_state.first_position = first_position;
+				new_state.second_position = second_position;
+				new_state.bits = total_bits;
+				// keep the best few layouts that read up to the same position of the first row
+				auto &target = frontier[first_position];
+				if (target.size() >= SNIFF_STATES_PER_POSITION) {
+					auto worst = std::min_element(
+					    target.begin(), target.end(),
+					    [](const SniffRowPairState &a, const SniffRowPairState &b) { return a.bits < b.bits; });
+					if (worst->bits >= total_bits) {
+						continue;
+					}
+					*worst = std::move(new_state);
+				} else {
+					target.push_back(std::move(new_state));
+				}
+			}
+		}
+	}
+}
+
+//! Scores the layouts against the first "max_bytes" of the sample, drops the duplicates and the ones that do not
+//! fit, and sorts the rest - best first
+void ScoreSniffLayouts(const SniffSample &sample, idx_t max_bytes, vector<SniffState> &candidates) {
+	for (auto &candidate : candidates) {
+		candidate.prefix1_lengths.assign(candidate.kinds.size(), 0);
+	}
+	std::sort(candidates.begin(), candidates.end(),
+	          [](const SniffState &a, const SniffState &b) { return a.kinds < b.kinds; });
+	candidates.erase(std::unique(candidates.begin(), candidates.end(),
+	                             [](const SniffState &a, const SniffState &b) { return a.kinds == b.kinds; }),
+	                 candidates.end());
+	vector<SniffState> valid;
+	for (auto &candidate : candidates) {
+		if (ValidateSniffLayout(sample, candidate, max_bytes, candidate.score, candidate.prior, candidate.position)) {
+			valid.push_back(std::move(candidate));
+		}
+	}
+	std::stable_sort(valid.begin(), valid.end(),
+	                 [](const SniffState &a, const SniffState &b) { return a.score > b.score; });
+	candidates = std::move(valid);
+}
+
+//! The kind of a fixed-length value of the given length, if there is one
+optional_idx FixedSniffKind(idx_t length) {
+	for (idx_t k = 0; k < SNIFF_KIND_COUNT; k++) {
+		if (SNIFF_KINDS[k].prefix_length == 0 && SNIFF_KINDS[k].length == length) {
+			return k;
+		}
+	}
+	return optional_idx();
+}
+
+//! Adds the layouts that split two neighbouring fixed-length values differently, or merge them into one value
+void AddSniffNeighbours(const SniffState &state, vector<SniffState> &candidates) {
+	auto &kinds = state.kinds;
+	for (idx_t c = 0; c + 1 < kinds.size(); c++) {
+		auto &left = SNIFF_KINDS[kinds[c]];
+		auto &right = SNIFF_KINDS[kinds[c + 1]];
+		if (left.prefix_length != 0 || right.prefix_length != 0) {
+			continue;
+		}
+		idx_t total = left.length + right.length;
+		auto merged = FixedSniffKind(total);
+		if (merged.IsValid()) {
+			SniffState neighbour;
+			neighbour.kinds = kinds;
+			neighbour.kinds[c] = NumericCast<uint8_t>(merged.GetIndex());
+			neighbour.kinds.erase(neighbour.kinds.begin() + NumericCast<int64_t>(c + 1));
+			candidates.push_back(std::move(neighbour));
+		}
+		for (idx_t split = 1; split < total; split++) {
+			auto first = FixedSniffKind(split);
+			auto second = FixedSniffKind(total - split);
+			if (split == left.length || !first.IsValid() || !second.IsValid()) {
+				continue;
+			}
+			SniffState neighbour;
+			neighbour.kinds = kinds;
+			neighbour.kinds[c] = NumericCast<uint8_t>(first.GetIndex());
+			neighbour.kinds[c + 1] = NumericCast<uint8_t>(second.GetIndex());
+			candidates.push_back(std::move(neighbour));
+		}
+	}
+	// a fixed-length value that holds two values
+	for (idx_t c = 0; c < kinds.size(); c++) {
+		auto &kind = SNIFF_KINDS[kinds[c]];
+		if (kind.prefix_length != 0) {
+			continue;
+		}
+		for (idx_t split = 1; split < kind.length; split++) {
+			auto first = FixedSniffKind(split);
+			auto second = FixedSniffKind(kind.length - split);
+			if (!first.IsValid() || !second.IsValid()) {
+				continue;
+			}
+			SniffState neighbour;
+			neighbour.kinds = kinds;
+			neighbour.kinds[c] = NumericCast<uint8_t>(first.GetIndex());
+			neighbour.kinds.insert(neighbour.kinds.begin() + NumericCast<int64_t>(c + 1),
+			                       NumericCast<uint8_t>(second.GetIndex()));
+			candidates.push_back(std::move(neighbour));
+		}
+	}
+}
+
+//! Whether the sample is text with line breaks, as bcp writes in character (-c) or unicode character (-w) format.
+//! Character format writes an empty string as a NUL character
+bool IsCharacterFormat(const_data_ptr_t buffer, idx_t size, bool at_end) {
+	// the sample may end in the middle of a character
+	auto length = at_end ? size : size - MinValue<idx_t>(size, 4);
+	bool has_line_break = false;
+	bool utf8 = true;
+	for (idx_t i = 0; i < length && utf8; i++) {
+		has_line_break = has_line_break || buffer[i] == '\n';
+		utf8 = buffer[i] == 0 || !IsTextControlCharacter(buffer[i]);
+	}
+	if (utf8 && has_line_break && Utf8Proc::Analyze(const_char_ptr_cast(buffer), length) != UnicodeType::INVALID) {
+		return true;
+	}
+	has_line_break = false;
+	length -= length % 2;
+	for (idx_t i = 0; i < length; i += 2) {
+		uint32_t unit = Load<uint16_t>(buffer + i);
+		if (unit != 0 && IsTextControlCharacter(unit)) {
+			return false;
+		}
+		has_line_break = has_line_break || unit == '\n';
+	}
+	return has_line_break;
+}
+
+//! Infers the SQL Server types of the columns of a native (-n) or unicode native (-N) data file
+vector<string> InferColumnTypes(ClientContext &context, const OpenFileInfo &file, bool utf8) {
+	BCPFileReader reader(context, file);
+	const_data_ptr_t buffer;
+	auto size = reader.Peek(SNIFF_SAMPLE_BYTES, buffer);
+	bool at_end = size < SNIFF_SAMPLE_BYTES;
+	if (size == 0) {
+		throw InvalidInputException("read_bcp: cannot infer the columns of \"%s\" - the file is empty. Pass the "
+		                            "\"columns\" or \"format_file\" option",
+		                            file.path);
+	}
+	if (IsCharacterFormat(buffer, size, at_end)) {
+		throw InvalidInputException("read_bcp: \"%s\" looks like a bcp file in character format (-c or -w) - its "
+		                            "columns cannot be inferred. Pass the \"format_file\" option",
+		                            file.path);
+	}
+	SniffSample sample(buffer, size, at_end);
+	// guess where the second row starts, then search the layouts that read both the first and the second row
+	vector<SniffState> candidates;
+	SniffFieldCache cache(sample);
+	idx_t searched_bytes = 0;
+	for (auto row_length : SniffRowLengths(sample)) {
+		if (searched_bytes + row_length > SNIFF_SEARCH_ROW_BYTES) {
+			continue;
+		}
+		searched_bytes += row_length;
+		SearchRowLayouts(sample, cache, row_length, candidates);
+	}
+	// a layout that repeats itself reads several rows as one - try the layout of a single row as well
+	auto searched = candidates.size();
+	for (idx_t i = 0; i < searched; i++) {
+		auto column_count = candidates[i].kinds.size();
+		for (idx_t period = 1; period < column_count; period++) {
+			if (column_count % period != 0) {
+				continue;
+			}
+			bool repeats = true;
+			for (idx_t c = period; c < column_count && repeats; c++) {
+				repeats = candidates[i].kinds[c] == candidates[i].kinds[c - period];
+			}
+			if (repeats) {
+				SniffState reduced;
+				reduced.kinds.assign(candidates[i].kinds.begin(),
+				                     candidates[i].kinds.begin() + NumericCast<int64_t>(period));
+				candidates.push_back(std::move(reduced));
+			}
+		}
+	}
+	ScoreSniffLayouts(sample, SNIFF_SEARCH_BYTES, candidates);
+	// try the neighbours of the best layouts: fixed-length values next to each other can be split differently
+	vector<SniffState> neighbours;
+	for (idx_t i = 0, refined = 0; i < candidates.size() && refined < SNIFF_REFINED_CANDIDATES; i++) {
+		if (candidates[i].kinds.size() > SNIFF_REFINED_COLUMNS) {
+			continue;
+		}
+		AddSniffNeighbours(candidates[i], neighbours);
+		refined++;
+	}
+	ScoreSniffLayouts(sample, SNIFF_SEARCH_BYTES, neighbours);
+	for (auto &neighbour : neighbours) {
+		candidates.push_back(std::move(neighbour));
+	}
+	std::stable_sort(candidates.begin(), candidates.end(),
+	                 [](const SniffState &a, const SniffState &b) { return a.score > b.score; });
+	// check the most promising layouts against the whole sample
+	vector<SniffState> finalists;
+	for (idx_t i = 0; i < candidates.size() && finalists.size() < SNIFF_FINAL_CANDIDATES; i++) {
+		auto &candidate = candidates[i];
+		if (!ValidateSniffLayout(sample, candidate, SNIFF_FINAL_BYTES, candidate.score, candidate.prior,
+		                         candidate.position)) {
+			continue;
+		}
+		if (candidate.score <= 0 || candidate.position >= size || candidate.position < SNIFF_MIN_ROW_BYTES) {
+			// a layout that does not explain the data, that reads the whole file as a single row, or whose rows are
+			// so short that any data fits them
+			continue;
+		}
+		finalists.push_back(candidate);
+	}
+	// layouts that explain the data about as well as the best one are as likely - prefer the one with the shortest
+	// first row, which does not read several rows as one, and then the one whose values look most like their types
+	optional_ptr<const SniffState> best;
+	if (!finalists.empty()) {
+		auto total_score = [](const SniffState &state) {
+			return state.score + SNIFF_PRIOR_SHARE * state.prior;
+		};
+		double best_score = total_score(finalists[0]);
+		for (auto &finalist : finalists) {
+			best_score = MaxValue<double>(best_score, total_score(finalist));
+		}
+		auto threshold =
+		    best_score - MaxValue<double>(std::abs(best_score) * SNIFF_SCORE_TOLERANCE, SNIFF_SCORE_MARGIN);
+		for (auto &finalist : finalists) {
+			if (total_score(finalist) < threshold) {
+				continue;
+			}
+			if (!best || finalist.position < best->position ||
+			    (finalist.position == best->position && total_score(finalist) > total_score(*best))) {
+				best = finalist;
+			}
+		}
+	}
+	if (!best) {
+		throw InvalidInputException(
+		    "read_bcp: could not infer the columns of \"%s\" - it does not look like a bcp file in native format. Pass "
+		    "the \"columns\" or \"format_file\" option",
+		    file.path);
+	}
+	// determine the type of each column from all values in the sample
+	vector<SniffColumnStats> stats(best->kinds.size());
+	SniffValue value;
+	idx_t position = 0;
+	while (position < size) {
+		bool complete = true;
+		for (idx_t c = 0; c < best->kinds.size() && complete; c++) {
+			complete = SniffField(buffer, size, position, SNIFF_KINDS[best->kinds[c]], value) == SniffParseResult::OK;
+			if (complete) {
+				stats[c].Update(SNIFF_KINDS[best->kinds[c]], value);
+			}
+		}
+		if (!complete) {
+			break;
+		}
+	}
+	vector<string> types;
+	for (idx_t c = 0; c < best->kinds.size(); c++) {
+		types.push_back(stats[c].GetType(SNIFF_KINDS[best->kinds[c]], utf8));
+	}
+	return types;
+}
+
+BCPLayout InferLayout(ClientContext &context, const OpenFileInfo &file, bool utf8) {
+	auto types = InferColumnTypes(context, file, utf8);
+	child_list_t<Value> columns;
+	for (idx_t i = 0; i < types.size(); i++) {
+		columns.emplace_back("column" + to_string(i), Value(types[i]));
+	}
+	return ParseColumns(Value::STRUCT(std::move(columns)), false);
+}
+
+void PrepareReader(BCPFileReader &reader, const BCPLayout &layout) {
+	auto &first_field = layout.fields[0];
+	if (first_field.type == BCPType::NCHAR && !first_field.terminator.empty()) {
+		reader.SkipByteOrderMark();
+	}
+}
+
+//===--------------------------------------------------------------------===//
 // Bind
 //===--------------------------------------------------------------------===//
 struct ReadBCPData : public TableFunctionData {
@@ -1122,6 +2793,7 @@ void SniffDecimals(ClientContext &context, ReadBCPData &data) {
 		return;
 	}
 	BCPFileReader reader(context, data.file);
+	PrepareReader(reader, layout);
 	for (; reader.row < SNIFF_ROW_LIMIT && unknown > 0 && !reader.AtEndOfFile(); reader.row++) {
 		for (auto &field : layout.fields) {
 			const_data_ptr_t value;
@@ -1196,14 +2868,13 @@ unique_ptr<FunctionData> ReadBCPBind(ClientContext &context, TableFunctionBindIn
 			throw BinderException("read_bcp: unknown encoding \"%s\"", result->encoding);
 		}
 	}
-	if (!columns.type().IsValid() || columns.type().id() == LogicalTypeId::INVALID) {
+	if (columns.IsNull()) {
 		if (format_file.empty()) {
-			throw BinderException("read_bcp: either the \"columns\" or the \"format_file\" option is required - bcp "
-			                      "native data files do not describe their own columns. Pass the SQL Server types, "
-			                      "e.g. columns={'id': 'int NOT NULL', 'name': 'nvarchar(50)'}, or a format file "
-			                      "written by \"bcp ... format nul -n -f file.fmt\"");
+			// the data file does not describe its columns - infer them from the data
+			result->layout = InferLayout(context, result->file, result->IsUTF8());
+		} else {
+			result->layout = ParseFormatFile(context, format_file);
 		}
-		result->layout = ParseFormatFile(context, format_file);
 	} else {
 		if (!format_file.empty()) {
 			throw BinderException("read_bcp: the \"columns\" and \"format_file\" options cannot be combined");
@@ -1246,8 +2917,11 @@ struct ReadBCPGlobalState : public GlobalTableFunctionState {
 	unique_ptr<ExpressionExecutor> decoder;
 	DataChunk decode_input;
 	string conversion_buffer;
-	date_t date_epoch_1900;
-	date_t date_epoch_0001;
+	string hex_buffer;
+	//! The index in the output of each column - invalid for a column that is not projected
+	vector<optional_idx> output_index;
+	//! Output columns that are always NULL (virtual columns this function does not produce)
+	vector<idx_t> null_columns;
 
 	idx_t MaxThreads() const override {
 		return 1;
@@ -1258,6 +2932,16 @@ unique_ptr<GlobalTableFunctionState> ReadBCPInitGlobal(ClientContext &context, T
 	auto &bind_data = input.bind_data->Cast<ReadBCPData>();
 	auto result = make_uniq<ReadBCPGlobalState>();
 	result->reader = make_uniq<BCPFileReader>(context, bind_data.file);
+	PrepareReader(*result->reader, bind_data.layout);
+	result->output_index.resize(bind_data.layout.columns.size());
+	for (idx_t i = 0; i < input.column_ids.size(); i++) {
+		auto column_id = input.column_ids[i];
+		if (!IsVirtualColumn(column_id) && column_id < bind_data.layout.columns.size()) {
+			result->output_index[column_id] = i;
+		} else {
+			result->null_columns.push_back(i);
+		}
+	}
 	for (auto &column : bind_data.layout.columns) {
 		auto &field = bind_data.layout.fields[column.field];
 		result->read_types.push_back(GetReadType(field, column, bind_data.IsUTF8()));
@@ -1273,50 +2957,7 @@ unique_ptr<GlobalTableFunctionState> ReadBCPInitGlobal(ClientContext &context, T
 		result->decoder = make_uniq<ExpressionExecutor>(context, *result->decode_expression);
 		result->decode_input.Initialize(context, {LogicalType::BLOB});
 	}
-	result->date_epoch_1900 = Date::FromDate(1900, 1, 1);
-	result->date_epoch_0001 = Date::FromDate(1, 1, 1);
 	return std::move(result);
-}
-
-[[noreturn]] void ThrowLengthMismatch(const BCPColumn &column, idx_t expected, idx_t length,
-                                      const BCPFileReader &reader) {
-	throw InvalidInputException("read_bcp: column \"%s\" expects a value of %llu bytes, but found %llu bytes %s - the "
-	                            "columns or the format file do not match the layout of the data file",
-	                            column.name, expected, length, reader.Location());
-}
-
-void CheckLength(const BCPColumn &column, idx_t expected, idx_t length, const BCPFileReader &reader) {
-	if (length != expected) {
-		ThrowLengthMismatch(column, expected, length, reader);
-	}
-}
-
-//! Reads a little-endian unsigned integer of up to 8 bytes
-uint64_t LoadUnsigned(const_data_ptr_t data, idx_t length) {
-	uint64_t result = 0;
-	for (idx_t i = 0; i < length; i++) {
-		result |= uint64_t(data[i]) << (8 * i);
-	}
-	return result;
-}
-
-//! The time of day of a time, datetime2 or datetimeoffset value in microseconds
-int64_t DecodeTime(const BCPColumn &column, const_data_ptr_t data, idx_t length, const BCPFileReader &reader) {
-	if (length < 3 || length > 5) {
-		ThrowLengthMismatch(column, 5, length, reader);
-	}
-	idx_t scale;
-	if (column.scale.IsValid()) {
-		scale = column.scale.GetIndex();
-	} else {
-		// the fractional seconds precision is not stored with the value - assume the most common one for its size
-		scale = length == 3 ? 0 : length == 4 ? 3 : 7;
-	}
-	auto ticks = int64_t(LoadUnsigned(data, length));
-	if (scale <= 6) {
-		return ticks * NumericCast<int64_t>(Hugeint::Cast<int64_t>(Hugeint::POWERS_OF_TEN[6 - scale]));
-	}
-	return ticks / NumericCast<int64_t>(Hugeint::Cast<int64_t>(Hugeint::POWERS_OF_TEN[scale - 6]));
 }
 
 template <class T>
@@ -1343,81 +2984,55 @@ void WriteDecimal(Vector &target, idx_t row, hugeint_t value) {
 	}
 }
 
-void ConvertUTF16(const BCPColumn &column, const_data_ptr_t data, idx_t length, string &result,
-                  const BCPFileReader &reader) {
-	if (length % 2 != 0) {
-		throw InvalidInputException("read_bcp: column \"%s\" has a unicode value of an odd number of bytes (%llu) %s "
-		                            "- the columns or the format file do not match the layout of the data file",
-		                            column.name, length, reader.Location());
-	}
-	result.clear();
-	auto append = [&](uint32_t code_point) {
-		if (code_point < 0x80) {
-			result += char(code_point);
-		} else if (code_point < 0x800) {
-			result += char(0xC0 | (code_point >> 6));
-			result += char(0x80 | (code_point & 0x3F));
-		} else if (code_point < 0x10000) {
-			result += char(0xE0 | (code_point >> 12));
-			result += char(0x80 | ((code_point >> 6) & 0x3F));
-			result += char(0x80 | (code_point & 0x3F));
-		} else {
-			result += char(0xF0 | (code_point >> 18));
-			result += char(0x80 | ((code_point >> 12) & 0x3F));
-			result += char(0x80 | ((code_point >> 6) & 0x3F));
-			result += char(0x80 | (code_point & 0x3F));
-		}
-	};
-	constexpr uint32_t REPLACEMENT_CHARACTER = 0xFFFD;
-	for (idx_t i = 0; i < length; i += 2) {
-		uint32_t unit = Load<uint16_t>(data + i);
-		if (unit >= 0xD800 && unit <= 0xDBFF) {
-			if (i + 2 < length) {
-				uint32_t low = Load<uint16_t>(data + i + 2);
-				if (low >= 0xDC00 && low <= 0xDFFF) {
-					append(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00));
-					i += 2;
-					continue;
-				}
-			}
-			// an unpaired surrogate (allowed in UCS-2 data) cannot be represented in UTF-8
-			append(REPLACEMENT_CHARACTER);
-		} else if (unit >= 0xDC00 && unit <= 0xDFFF) {
-			append(REPLACEMENT_CHARACTER);
-		} else {
-			append(unit);
-		}
-	}
+void WriteString(Vector &target, idx_t row, const char *data, idx_t length) {
+	FlatVector::GetDataMutable<string_t>(target)[row] = StringVector::AddStringOrBlob(target, data, length);
 }
 
-void WriteValue(ReadBCPGlobalState &state, const ReadBCPData &bind_data, const BCPField &field,
-                const BCPColumn &column, Vector &target, idx_t row, const_data_ptr_t data, idx_t length) {
+void WriteValue(ReadBCPGlobalState &state, const ReadBCPData &bind_data, const BCPField &field, const BCPColumn &column,
+                Vector &target, idx_t row, const_data_ptr_t data, idx_t length) {
 	auto &reader = *state.reader;
 	switch (field.type) {
-	case BCPType::CHAR: {
+	case BCPType::CHAR:
+	case BCPType::NCHAR: {
 		auto text = const_char_ptr_cast(data);
-		if (bind_data.IsUTF8()) {
-			if (Utf8Proc::Analyze(text, length) == UnicodeType::INVALID) {
-				throw InvalidInputException(
-				    "read_bcp: column \"%s\" has a value that is not valid UTF-8 %s - set the \"encoding\" option to the "
-				    "code page of the data (e.g. encoding='latin-1', or encoding='shift_jis' with the encodings "
-				    "extension), or export the data in unicode format (bcp -N)",
-				    column.name, reader.Location());
-			}
-			FlatVector::GetDataMutable<string_t>(target)[row] = StringVector::AddString(target, text, length);
-		} else {
-			FlatVector::GetDataMutable<string_t>(target)[row] = StringVector::AddStringOrBlob(target, text, length);
+		if (field.type == BCPType::NCHAR) {
+			CheckUTF16Length(column, length, reader);
+			ConvertUTF16(data, length, state.conversion_buffer);
+			text = state.conversion_buffer.c_str();
+			length = state.conversion_buffer.size();
+		} else if (bind_data.IsUTF8() && Utf8Proc::Analyze(text, length) == UnicodeType::INVALID) {
+			throw InvalidInputException(
+			    "read_bcp: column \"%s\" has a value that is not valid UTF-8 %s - set the \"encoding\" option to the "
+			    "code page of the data (e.g. encoding='latin-1', or encoding='shift_jis' with the encodings "
+			    "extension), or export the data in unicode format (bcp -N)",
+			    column.name, reader.Location());
 		}
+		if (column.type == BCPType::BINARY) {
+			// character format stores binary values as hexadecimal text
+			if (!TryDecodeHex(text, length, state.hex_buffer)) {
+				throw InvalidInputException("read_bcp: column \"%s\" has a binary value that is not hexadecimal %s",
+				                            column.name, reader.Location());
+			}
+			WriteString(target, row, state.hex_buffer.c_str(), state.hex_buffer.size());
+			break;
+		}
+		WriteString(target, row, text, length);
 		break;
 	}
-	case BCPType::NCHAR:
-		ConvertUTF16(column, data, length, state.conversion_buffer, reader);
-		FlatVector::GetDataMutable<string_t>(target)[row] = StringVector::AddString(target, state.conversion_buffer);
-		break;
 	case BCPType::BINARY:
+		WriteString(target, row, const_char_ptr_cast(data), length);
+		break;
 	case BCPType::VARIANT:
-		FlatVector::GetDataMutable<string_t>(target)[row] =
-		    StringVector::AddStringOrBlob(target, const_char_ptr_cast(data), length);
+		if (length == 0) {
+			// a NULL sql_variant is stored as an empty value
+			FlatVector::SetNull(target, row, true);
+			break;
+		}
+		if (!TryDecodeVariant(data, length, state.conversion_buffer)) {
+			throw InvalidInputException("read_bcp: column \"%s\" has an invalid or unsupported sql_variant value %s",
+			                            column.name, reader.Location());
+		}
+		WriteString(target, row, state.conversion_buffer.c_str(), state.conversion_buffer.size());
 		break;
 	case BCPType::BIT:
 		CheckLength(column, 1, length, reader);
@@ -1449,23 +3064,22 @@ void WriteValue(ReadBCPGlobalState &state, const ReadBCPData &bind_data, const B
 		break;
 	case BCPType::DECIMAL: {
 		// precision, scale, sign (1 = positive) and a 16-byte little-endian magnitude
+		hugeint_t value;
 		if (length < 3 || length > 19) {
 			ThrowLengthMismatch(column, 19, length, reader);
 		}
 		uint8_t value_scale = data[1];
-		bool positive = data[2] != 0;
-		uint8_t magnitude[16] = {};
-		memcpy(magnitude, data + 3, length - 3);
-		auto lower = Load<uint64_t>(magnitude);
-		auto upper = Load<uint64_t>(magnitude + 8);
-		auto &type = target.GetType();
-		auto width = DecimalType::GetWidth(type);
-		auto scale = DecimalType::GetScale(type);
-		if (upper > uint64_t(NumericLimits<int64_t>::Maximum()) || value_scale > Decimal::MAX_WIDTH_DECIMAL) {
+		if (value_scale > Decimal::MAX_WIDTH_DECIMAL || !TryDecodeDecimal(data + 2, length - 2, value)) {
 			throw InvalidInputException("read_bcp: invalid decimal value in column \"%s\" %s", column.name,
 			                            reader.Location());
 		}
-		hugeint_t value(int64_t(upper), lower);
+		auto &type = target.GetType();
+		auto width = DecimalType::GetWidth(type);
+		auto scale = DecimalType::GetScale(type);
+		bool negative = value < 0;
+		if (negative) {
+			value = -value;
+		}
 		if (value_scale > scale) {
 			value = value / Hugeint::POWERS_OF_TEN[value_scale - scale];
 		}
@@ -1476,51 +3090,34 @@ void WriteValue(ReadBCPGlobalState &state, const ReadBCPData &bind_data, const B
 		if (value_scale < scale) {
 			value = value * Hugeint::POWERS_OF_TEN[scale - value_scale];
 		}
-		WriteDecimal(target, row, positive ? value : -value);
+		WriteDecimal(target, row, negative ? -value : value);
 		break;
 	}
-	case BCPType::MONEY: {
-		// the high 32 bits are stored first
+	case BCPType::MONEY:
 		CheckLength(column, 8, length, reader);
-		uint64_t bits = (uint64_t(Load<uint32_t>(data)) << 32) | uint64_t(Load<uint32_t>(data + 4));
-		int64_t value;
-		memcpy(&value, &bits, sizeof(value));
-		WriteNumeric<int64_t>(target, row, value);
+		WriteDecimal(target, row, hugeint_t(DecodeMoney(data)));
 		break;
-	}
 	case BCPType::SMALLMONEY:
 		CheckLength(column, 4, length, reader);
-		WriteNumeric<int64_t>(target, row, Load<int32_t>(data));
+		WriteDecimal(target, row, hugeint_t(Load<int32_t>(data)));
 		break;
-	case BCPType::DATETIME: {
-		// days since 1900-01-01 and 1/300 seconds since midnight
+	case BCPType::DATETIME:
 		CheckLength(column, 8, length, reader);
-		int64_t days = Load<int32_t>(data);
-		int64_t ticks = Load<uint32_t>(data + 4);
-		int64_t micros = (ticks * 10000 + 1) / 3;
-		WriteNumeric<timestamp_t>(
-		    target, row, timestamp_t((state.date_epoch_1900.days + days) * Interval::MICROS_PER_DAY + micros));
+		WriteNumeric<timestamp_t>(target, row, DecodeDateTime(data));
 		break;
-	}
-	case BCPType::SMALLDATETIME: {
-		// days since 1900-01-01 and minutes since midnight
+	case BCPType::SMALLDATETIME:
 		CheckLength(column, 4, length, reader);
-		int64_t days = Load<uint16_t>(data);
-		int64_t minutes = Load<uint16_t>(data + 2);
-		WriteNumeric<timestamp_t>(target, row,
-		                          timestamp_t((state.date_epoch_1900.days + days) * Interval::MICROS_PER_DAY +
-		                                      minutes * Interval::MICROS_PER_MINUTE));
+		WriteNumeric<timestamp_t>(target, row, DecodeSmallDateTime(data));
 		break;
-	}
-	case BCPType::DATE: {
-		// days since 0001-01-01
+	case BCPType::DATE:
 		CheckLength(column, 3, length, reader);
-		auto days = int32_t(LoadUnsigned(data, 3));
-		WriteNumeric<date_t>(target, row, date_t(state.date_epoch_0001.days + days));
+		WriteNumeric<date_t>(target, row, DecodeDate(data));
 		break;
-	}
 	case BCPType::TIME:
-		WriteNumeric<dtime_t>(target, row, dtime_t(DecodeTime(column, data, length, reader)));
+		if (length < 3 || length > 5) {
+			ThrowLengthMismatch(column, 5, length, reader);
+		}
+		WriteNumeric<dtime_t>(target, row, dtime_t(DecodeTime(data, length)));
 		break;
 	case BCPType::DATETIME2:
 	case BCPType::DATETIMEOFFSET: {
@@ -1530,24 +3127,13 @@ void WriteValue(ReadBCPGlobalState &state, const ReadBCPData &bind_data, const B
 		if (length < extra + 3 || length > extra + 5) {
 			ThrowLengthMismatch(column, extra + 5, length, reader);
 		}
-		auto time_length = length - extra;
-		auto micros = DecodeTime(column, data, time_length, reader);
-		auto days = int64_t(LoadUnsigned(data + time_length, 3));
-		WriteNumeric<timestamp_t>(
-		    target, row, timestamp_t((state.date_epoch_0001.days + days) * Interval::MICROS_PER_DAY + micros));
+		WriteNumeric<timestamp_t>(target, row, DecodeDateTime2(data, length - extra));
 		break;
 	}
-	case BCPType::UNIQUEIDENTIFIER: {
-		// the first three groups are stored little-endian
+	case BCPType::UNIQUEIDENTIFIER:
 		CheckLength(column, 16, length, reader);
-		data_t bytes[16];
-		const idx_t order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
-		for (idx_t i = 0; i < 16; i++) {
-			bytes[i] = data[order[i]];
-		}
-		WriteNumeric<hugeint_t>(target, row, UUID::FromBlob(bytes));
+		WriteNumeric<hugeint_t>(target, row, DecodeUUID(data));
 		break;
-	}
 	default:
 		throw InternalException("read_bcp: unsupported field type");
 	}
@@ -1562,17 +3148,20 @@ void ReadBCPFunction(ClientContext &context, TableFunctionInput &input, DataChun
 	auto &layout = bind_data.layout;
 	auto &reader = *state.reader;
 	auto column_count = layout.columns.size();
-	D_ASSERT(output.ColumnCount() == column_count);
 
 	// fields whose decoded type differs from the type they are produced as are read into a vector of their own
 	vector<unique_ptr<Vector>> read_vectors(column_count);
-	vector<reference<Vector>> targets;
+	vector<optional_ptr<Vector>> targets(column_count);
 	for (idx_t c = 0; c < column_count; c++) {
-		if (state.read_types[c] == output.data[c].GetType()) {
-			targets.push_back(output.data[c]);
+		if (!state.output_index[c].IsValid()) {
+			continue;
+		}
+		auto &result = output.data[state.output_index[c].GetIndex()];
+		if (state.read_types[c] == result.GetType()) {
+			targets[c] = result;
 		} else {
 			read_vectors[c] = make_uniq<Vector>(state.read_types[c]);
-			targets.push_back(*read_vectors[c]);
+			targets[c] = *read_vectors[c];
 		}
 	}
 
@@ -1586,11 +3175,11 @@ void ReadBCPFunction(ClientContext &context, TableFunctionInput &input, DataChun
 			const_data_ptr_t data;
 			idx_t length;
 			bool is_valid = reader.ReadField(field, data, length);
-			if (!field.column.IsValid()) {
+			if (!field.column.IsValid() || !targets[field.column.GetIndex()]) {
 				continue;
 			}
 			auto column_idx = field.column.GetIndex();
-			auto &target = targets[column_idx].get();
+			auto &target = *targets[column_idx];
 			if (!is_valid) {
 				FlatVector::SetNull(target, count, true);
 				continue;
@@ -1605,23 +3194,28 @@ void ReadBCPFunction(ClientContext &context, TableFunctionInput &input, DataChun
 		if (!read_vectors[c]) {
 			continue;
 		}
-		auto &field = layout.fields[layout.columns[c].field];
+		auto &column = layout.columns[c];
+		auto &field = layout.fields[column.field];
+		auto &result = output.data[state.output_index[c].GetIndex()];
 		auto &read_vector = *read_vectors[c];
 		FlatVector::SetSize(read_vector, count);
 		reference<Vector> source(read_vector);
 		Vector decoded(LogicalType::VARCHAR);
-		if (field.type == BCPType::CHAR && !bind_data.IsUTF8()) {
+		if (field.type == BCPType::CHAR && !bind_data.IsUTF8() && column.type != BCPType::BINARY) {
 			state.decode_input.Reset();
 			state.decode_input.data[0].Reference(read_vector);
 			state.decode_input.SetChildCardinality(count);
-			if (output.data[c].GetType().id() == LogicalTypeId::VARCHAR) {
-				state.decoder->ExecuteExpression(state.decode_input, output.data[c]);
+			if (result.GetType().id() == LogicalTypeId::VARCHAR) {
+				state.decoder->ExecuteExpression(state.decode_input, result);
 				continue;
 			}
 			state.decoder->ExecuteExpression(state.decode_input, decoded);
 			source = decoded;
 		}
-		VectorOperations::Cast(context, source.get(), output.data[c], count);
+		VectorOperations::Cast(context, source.get(), result, count);
+	}
+	for (auto &index : state.null_columns) {
+		output.data[index].Reference(Value(output.data[index].GetType()), count_t(count));
 	}
 	output.SetChildCardinality(count);
 }
@@ -1640,6 +3234,68 @@ unique_ptr<NodeStatistics> ReadBCPCardinality(ClientContext &context, const Func
 	return make_uniq<NodeStatistics>(NumericCast<idx_t>(file_info->file_size) / row_width);
 }
 
+//===--------------------------------------------------------------------===//
+// sniff_bcp
+//===--------------------------------------------------------------------===//
+struct SniffBCPData : public TableFunctionData {
+	vector<string> names;
+	vector<string> sql_server_types;
+	vector<string> duckdb_types;
+};
+
+struct SniffBCPState : public GlobalTableFunctionState {
+	idx_t offset = 0;
+};
+
+unique_ptr<FunctionData> SniffBCPBind(ClientContext &context, TableFunctionBindInput &input,
+                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs[0].IsNull()) {
+		throw BinderException("sniff_bcp requires a non-NULL file name");
+	}
+	string encoding = "utf-8";
+	for (auto &kv : input.named_parameters) {
+		if (StringUtil::CIEquals(kv.first.GetIdentifierName(), "encoding") && !kv.second.IsNull()) {
+			encoding = StringUtil::Lower(StringValue::Get(kv.second));
+		}
+	}
+	auto result = make_uniq<SniffBCPData>();
+	OpenFileInfo file(StringValue::Get(input.inputs[0]));
+	auto types = InferColumnTypes(context, file, encoding == "utf-8" || encoding == "utf8");
+	for (idx_t i = 0; i < types.size(); i++) {
+		BCPField field;
+		BCPColumn column;
+		column.name = "column" + to_string(i);
+		ParseSQLServerType(types[i], false, field, column);
+		result->names.push_back(column.name);
+		result->sql_server_types.push_back(types[i]);
+		result->duckdb_types.push_back(GetColumnType(column).ToString());
+	}
+	names.emplace_back("column_name");
+	names.emplace_back("sql_server_type");
+	names.emplace_back("duckdb_type");
+	return_types.assign(3, LogicalType::VARCHAR);
+	return std::move(result);
+}
+
+unique_ptr<GlobalTableFunctionState> SniffBCPInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<SniffBCPState>();
+}
+
+void SniffBCPFunction(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &data = input.bind_data->Cast<SniffBCPData>();
+	auto &state = input.global_state->Cast<SniffBCPState>();
+	auto count = MinValue<idx_t>(data.names.size() - state.offset, STANDARD_VECTOR_SIZE);
+	auto names = FlatVector::Writer<string_t>(output.data[0], count);
+	auto sql_server_types = FlatVector::Writer<string_t>(output.data[1], count);
+	auto duckdb_types = FlatVector::Writer<string_t>(output.data[2], count);
+	for (idx_t i = 0; i < count; i++, state.offset++) {
+		names.WriteValue(string_t(data.names[state.offset]));
+		sql_server_types.WriteValue(string_t(data.sql_server_types[state.offset]));
+		duckdb_types.WriteValue(string_t(data.duckdb_types[state.offset]));
+	}
+	output.SetChildCardinality(count);
+}
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -1649,6 +3305,7 @@ TableFunction ReadBCPTableFunction::GetSingleFileFunction() {
 	TableFunction read_bcp("read_single_bcp_file", FunctionSignature().AddPositionalOnly("file", LogicalType::ANY),
 	                       ReadBCPFunction, ReadBCPBind, ReadBCPInitGlobal);
 	read_bcp.cardinality = ReadBCPCardinality;
+	read_bcp.projection_pushdown = true;
 	read_bcp.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
 		options.Add("columns", LogicalType::ANY)
 		    .Add("format_file", LogicalType::VARCHAR)
@@ -1667,6 +3324,11 @@ TableFunction ReadBCPTableFunction::GetFunction() {
 
 void ReadBCPTableFunction::RegisterFunction(BuiltinFunctions &set) {
 	set.AddFunction(MultiFileReader::CreateFunctionSet(GetFunction()));
+	TableFunction sniff_bcp("sniff_bcp", FunctionSignature().AddPositionalOnly("file", LogicalType::VARCHAR),
+	                        SniffBCPFunction, SniffBCPBind, SniffBCPInit);
+	sniff_bcp.GetSignature().WithTypedKwargs(
+	    "options", [](TypedKwargs &options) { options.Add("encoding", LogicalType::VARCHAR); });
+	set.AddFunction(sniff_bcp);
 }
 
 void BCPCopyFunction::RegisterFunction(BuiltinFunctions &set) {

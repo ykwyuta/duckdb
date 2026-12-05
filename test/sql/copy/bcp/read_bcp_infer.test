@@ -1,0 +1,209 @@
+# name: test/sql/copy/bcp/read_bcp_infer.test
+# description: Read SQL Server bcp native data files without a format file: the columns are given, or inferred
+# group: [bcp]
+
+# the columns are inferred from the data
+query III
+FROM sniff_bcp('{DATA_DIR}/bcp/orders.n.dat');
+----
+column0	int NOT NULL	INTEGER
+column1	nvarchar(4000)	VARCHAR
+column2	decimal(12,2)	DECIMAL(12,2)
+column3	datetime NOT NULL	TIMESTAMP
+column4	bit	BOOLEAN
+column5	smallint NOT NULL	SMALLINT
+column6	varchar(8000)	VARCHAR
+column7	money NOT NULL	DECIMAL(19,4)
+
+query III
+FROM sniff_bcp('{DATA_DIR}/bcp/sales.n.dat');
+----
+column0	int NOT NULL	INTEGER
+column1	varchar(8000)	VARCHAR
+column2	nvarchar(4000)	VARCHAR
+column3	int	INTEGER
+column4	decimal(9,2)	DECIMAL(9,2)
+column5	real	FLOAT
+column6	date NOT NULL	DATE
+column7	smallint	SMALLINT
+column8	float	DOUBLE
+
+# in unicode native format, varchar columns are stored as nvarchar
+query III
+FROM sniff_bcp('{DATA_DIR}/bcp/sales.N.dat');
+----
+column0	int NOT NULL	INTEGER
+column1	nvarchar(4000)	VARCHAR
+column2	nvarchar(4000)	VARCHAR
+column3	int	INTEGER
+column4	decimal(9,2)	DECIMAL(9,2)
+column5	real	FLOAT
+column6	date NOT NULL	DATE
+column7	smallint	SMALLINT
+column8	float	DOUBLE
+
+query III
+FROM sniff_bcp('{DATA_DIR}/bcp/not_null.n.dat');
+----
+column0	int NOT NULL	INTEGER
+column1	varchar(8000)	VARCHAR
+column2	decimal(5,1)	DECIMAL(5,1)
+column3	datetime NOT NULL	TIMESTAMP
+column4	bit	BOOLEAN
+column5	bigint NOT NULL	BIGINT
+column6	money NOT NULL	DECIMAL(19,4)
+column7	float NOT NULL	DOUBLE
+column8	smallint NOT NULL	SMALLINT
+column9	date NOT NULL	DATE
+column10	uniqueidentifier	UUID
+column11	nvarchar(4000)	VARCHAR
+
+query III
+FROM sniff_bcp('{DATA_DIR}/bcp/jp.n.dat');
+----
+column0	int NOT NULL	INTEGER
+column1	varchar(8000)	VARCHAR
+column2	nvarchar(4000)	VARCHAR
+
+# the inferred columns read the same values as the format file
+foreach file orders.n orders.N sales.n sales.N not_null.n not_null.N jp.n jp.N
+
+query I
+SELECT count(*) FROM (
+	FROM read_bcp('{DATA_DIR}/bcp/${file}.dat')
+	EXCEPT ALL
+	FROM read_bcp('{DATA_DIR}/bcp/${file}.dat', format_file = '{DATA_DIR}/bcp/${file}.fmt')
+);
+----
+0
+
+endloop
+
+query IIIIIIIII
+FROM read_bcp('{DATA_DIR}/bcp/sales.n.dat') ORDER BY column0 LIMIT 3;
+----
+1	west	製品-906	280	161.90	0.17175391	2023-01-31	149	8404.53453918
+2	north	製品-884	18	772.39	0.8838888	2021-01-01	226	29558.13446553331
+3	east	製品-492	207	151.06	0.4508073	2021-12-05	89	11543.62260162813
+
+query IIII
+SELECT count(*), count(column1), count(column3), count(DISTINCT column2) FROM read_bcp('{DATA_DIR}/bcp/sales.N.dat');
+----
+300	245	269	260
+
+# COPY FROM infers the columns as well
+statement ok
+CREATE TABLE sales (id INTEGER, region VARCHAR, product VARCHAR, units INTEGER, unit_price DECIMAL(9,2), discount REAL,
+	sold_on DATE, rep_id SMALLINT, total DOUBLE);
+
+statement ok
+COPY sales FROM '{DATA_DIR}/bcp/sales.N.dat' (FORMAT bcp);
+
+query I
+SELECT count(*) FROM (FROM sales EXCEPT FROM read_bcp('{DATA_DIR}/bcp/sales.n.dat', format_file = '{DATA_DIR}/bcp/sales.n.fmt'));
+----
+0
+
+statement ok
+CREATE TABLE two_columns (a INTEGER, b INTEGER);
+
+statement error
+COPY two_columns FROM '{DATA_DIR}/bcp/sales.n.dat' (FORMAT bcp);
+----
+<REGEX>:Binder Error: read_bcp: the data file has 9 columns, but 2 columns are expected.*
+
+# the columns given as a struct of SQL Server types
+query III
+FROM read_bcp('{DATA_DIR}/bcp/jp.n.dat', columns = {'id': 'int NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'})
+ORDER BY id;
+----
+1	テスト	メモ
+2	NULL	abc
+3	ｶﾅ漢字	NULL
+
+# the unicode option reads varchar columns as stored in unicode native format
+query III
+FROM read_bcp('{DATA_DIR}/bcp/jp.N.dat', columns = {'id': 'int NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'},
+	unicode = true) ORDER BY id;
+----
+1	テスト	メモ
+2	NULL	abc
+3	ｶﾅ漢字	NULL
+
+query IIIIIIIIIIII
+FROM read_bcp('{DATA_DIR}/bcp/not_null.n.dat', columns = {'id': 'int NOT NULL', 'name': 'varchar(10) NOT NULL',
+	'amount': 'decimal(5,1) NOT NULL', 'ts': 'datetime NOT NULL', 'flag': 'bit NOT NULL', 'big': 'bigint NOT NULL',
+	'price': 'money NOT NULL', 'ratio': 'float NOT NULL', 'small': 'smallint NOT NULL', 'd': 'date NOT NULL',
+	'g': 'uniqueidentifier NOT NULL', 'nm': 'nvarchar(10) NOT NULL'})
+ORDER BY id;
+----
+1	a	1.5	1900-01-01 00:00:00	true	10	12.3400	0.5	7	2024-01-01	bb25f146-c8af-493e-913f-a730ddd5fb28	東京
+2	bb	-2.5	1753-01-01 12:00:00	false	20000000000	-99.9900	10000000000.0	-7	1999-12-31	cabdcf4d-b69e-408e-b89e-c37be161f23d	大阪
+3	ccc	9999.9	2020-05-17 08:15:30	true	-1	0.0000	-3.5	0	2000-02-29	75392b7c-f4b3-4d28-8762-fc07f98e91b7	(empty)
+
+# a varchar column in a code page other than UTF-8
+query II
+FROM read_bcp('{DATA_DIR}/bcp/latin1.dat', columns = {'id': 'int NOT NULL', 'name': 'varchar(10)'}, encoding = 'latin-1');
+----
+1	café
+2	naïve
+3	plain
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/latin1.dat', columns = {'id': 'int NOT NULL', 'name': 'varchar(10)'});
+----
+<REGEX>:.*Invalid Input Error.*
+
+# an nvarchar(max) value of unknown length is stored in chunks
+query II
+FROM read_bcp('{DATA_DIR}/bcp/chunked.dat', columns = {'id': 'int NOT NULL', 'value': 'nvarchar(max)'});
+----
+1	Hello, chunked world
+2	not chunked
+3	NULL
+
+# errors
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/truncated.dat', format_file = '{DATA_DIR}/bcp/not_null.n.fmt');
+----
+<REGEX>:Invalid Input Error: read_bcp: unexpected end of file.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/jp.n.dat', columns = {'id': 'int NOT NULL'}, format_file = '{DATA_DIR}/bcp/jp.n.fmt');
+----
+<REGEX>:.*cannot be combined.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/jp.n.dat', columns = {'id': 'geometry_point'});
+----
+<REGEX>:Invalid Input Error: read_bcp: unsupported SQL Server type.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/jp.n.dat', format_file = '{DATA_DIR}/bcp/jp.n.dat');
+----
+<REGEX>:Invalid Input Error: read_bcp:.*not a valid format file.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/jp.n.dat', columns = {'id': 'bigint NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'});
+----
+<REGEX>:Invalid Input Error: read_bcp:.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/parquet-testing/arrow_nan.parquet');
+----
+<REGEX>:Invalid Input Error: read_bcp: could not infer the columns.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/README.md');
+----
+<REGEX>:Invalid Input Error: read_bcp:.*looks like a bcp file in character format.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/jp.c.dat');
+----
+<REGEX>:Invalid Input Error: read_bcp:.*looks like a bcp file in character format.*
+
+statement error
+FROM read_bcp('{DATA_DIR}/bcp/all_types.w.dat');
+----
+<REGEX>:Invalid Input Error: read_bcp:.*looks like a bcp file in character format.*
