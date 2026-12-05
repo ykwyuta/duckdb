@@ -22,7 +22,7 @@ jobs:
     env:
       GEN: ninja
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install build tools
         run: |
@@ -43,7 +43,7 @@ jobs:
           cp build/release/duckdb build/release/src/libduckdb.so src/include/duckdb.h artifact/
           cd artifact && zip ../duckdb-linux-amd64.zip *
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: duckdb-linux-amd64
           path: duckdb-linux-amd64.zip
@@ -52,7 +52,7 @@ jobs:
     name: Windows (x64)
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Build
         shell: bash
@@ -64,7 +64,9 @@ jobs:
         shell: bash
         run: |
           build/release/Release/duckdb.exe -c "PRAGMA platform; PRAGMA version;"
-          build/release/test/Release/unittest.exe "test/sql/copy/bcp/*"
+          # The test runner looks for the shell next to the test directory
+          cp build/release/Release/duckdb.exe build/release/duckdb.exe
+          python build/release/test/unittest.py "test/sql/copy/bcp/*"
 
       - name: Package
         shell: pwsh
@@ -73,7 +75,7 @@ jobs:
           Copy-Item build/release/Release/duckdb.exe, build/release/src/Release/duckdb.dll, build/release/src/Release/duckdb.lib, src/include/duckdb.h artifact/
           Compress-Archive -Path artifact/* -DestinationPath duckdb-windows-amd64.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: duckdb-windows-amd64
           path: duckdb-windows-amd64.zip
