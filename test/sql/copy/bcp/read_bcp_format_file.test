@@ -81,7 +81,7 @@ query I
 SELECT count(*) FROM (
 	FROM all_types
 	EXCEPT
-	FROM read_bcp('{DATA_DIR}/bcp/all_types.N.dat', format_file = '{DATA_DIR}/bcp/all_types.N.fmt')
+	FROM read_bcp('{DATA_DIR}/bcp/all_types.un.dat', format_file = '{DATA_DIR}/bcp/all_types.un.fmt')
 );
 ----
 0
@@ -115,13 +115,13 @@ query I
 SELECT count(*) FROM (
 	FROM read_bcp('{DATA_DIR}/bcp/not_null.n.dat', format_file = '{DATA_DIR}/bcp/not_null.n.fmt')
 	EXCEPT
-	FROM read_bcp('{DATA_DIR}/bcp/not_null.N.dat', format_file = '{DATA_DIR}/bcp/not_null.N.fmt')
+	FROM read_bcp('{DATA_DIR}/bcp/not_null.un.dat', format_file = '{DATA_DIR}/bcp/not_null.un.fmt')
 );
 ----
 0
 
 # Japanese text in varchar columns is stored in the code page of the collation
-foreach mode n N c w
+foreach mode n un c w
 
 query III
 FROM read_bcp('{DATA_DIR}/bcp/jp.${mode}.dat', format_file = '{DATA_DIR}/bcp/jp.${mode}.fmt') ORDER BY id;
@@ -169,7 +169,7 @@ NULL	12.5000	10
 note 11	13.7500	11
 
 query IIII
-SELECT count(*), count(shipped), sum(amount), sum(price) FROM read_bcp('{DATA_DIR}/bcp/orders.N.dat', format_file = '{DATA_DIR}/bcp/orders.N.fmt');
+SELECT count(*), count(shipped), sum(amount), sum(price) FROM read_bcp('{DATA_DIR}/bcp/orders.un.dat', format_file = '{DATA_DIR}/bcp/orders.un.fmt');
 ----
 500	334	46342.50	156562.5000
 
@@ -190,7 +190,7 @@ statement ok
 CREATE TABLE jp (id INTEGER, name VARCHAR, memo VARCHAR);
 
 statement ok
-COPY jp FROM '{DATA_DIR}/bcp/jp.N.dat' (FORMAT bcp, columns {'id': 'int NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'}, unicode true);
+COPY jp FROM '{DATA_DIR}/bcp/jp.un.dat' (FORMAT bcp, columns {'id': 'int NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'}, unicode true);
 
 query III
 FROM jp ORDER BY id;

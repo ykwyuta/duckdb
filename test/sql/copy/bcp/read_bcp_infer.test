@@ -30,7 +30,7 @@ column8	float	DOUBLE
 
 # in unicode native format, varchar columns are stored as nvarchar
 query III
-FROM sniff_bcp('{DATA_DIR}/bcp/sales.N.dat');
+FROM sniff_bcp('{DATA_DIR}/bcp/sales.un.dat');
 ----
 column0	int NOT NULL	INTEGER
 column1	nvarchar(4000)	VARCHAR
@@ -66,7 +66,7 @@ column1	varchar(8000)	VARCHAR
 column2	nvarchar(4000)	VARCHAR
 
 # the inferred columns read the same values as the format file
-foreach file orders.n orders.N sales.n sales.N not_null.n not_null.N jp.n jp.N
+foreach file orders.n orders.un sales.n sales.un not_null.n not_null.un jp.n jp.un
 
 query I
 SELECT count(*) FROM (
@@ -87,7 +87,7 @@ FROM read_bcp('{DATA_DIR}/bcp/sales.n.dat') ORDER BY column0 LIMIT 3;
 3	east	製品-492	207	151.06	0.4508073	2021-12-05	89	11543.62260162813
 
 query IIII
-SELECT count(*), count(column1), count(column3), count(DISTINCT column2) FROM read_bcp('{DATA_DIR}/bcp/sales.N.dat');
+SELECT count(*), count(column1), count(column3), count(DISTINCT column2) FROM read_bcp('{DATA_DIR}/bcp/sales.un.dat');
 ----
 300	245	269	260
 
@@ -97,7 +97,7 @@ CREATE TABLE sales (id INTEGER, region VARCHAR, product VARCHAR, units INTEGER, 
 	sold_on DATE, rep_id SMALLINT, total DOUBLE);
 
 statement ok
-COPY sales FROM '{DATA_DIR}/bcp/sales.N.dat' (FORMAT bcp);
+COPY sales FROM '{DATA_DIR}/bcp/sales.un.dat' (FORMAT bcp);
 
 query I
 SELECT count(*) FROM (FROM sales EXCEPT FROM read_bcp('{DATA_DIR}/bcp/sales.n.dat', format_file = '{DATA_DIR}/bcp/sales.n.fmt'));
@@ -123,7 +123,7 @@ ORDER BY id;
 
 # the unicode option reads varchar columns as stored in unicode native format
 query III
-FROM read_bcp('{DATA_DIR}/bcp/jp.N.dat', columns = {'id': 'int NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'},
+FROM read_bcp('{DATA_DIR}/bcp/jp.un.dat', columns = {'id': 'int NOT NULL', 'name': 'varchar(20)', 'memo': 'nvarchar(20)'},
 	unicode = true) ORDER BY id;
 ----
 1	テスト	メモ
