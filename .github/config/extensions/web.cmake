@@ -5,7 +5,7 @@
 duckdb_extension_load(web
     LOAD_TESTS
     GIT_URL https://github.com/ykwyuta/duckdb-web
-    GIT_TAG fb38cbbf866b64dd128ba6b8c54f6dd899afa33d
+    GIT_TAG d29fdefd2130301169ef05a999fa779a2ffe0cb7
     )
 duckdb_extension_statically_link(web)
 
