@@ -98,13 +98,13 @@ class ExtensionLinkageTest(unittest.TestCase):
             if prebuilt:
                 archives = build / "prebuilt"
                 archives.mkdir()
-                for name in ("duckdb_static", "duckdb_shell", "test_extension", "tpcds_extension"):
+                for name in ("duckdb_static", "duckdb_shell", "test_extension", "autocomplete_extension"):
                     filename = f"{name}.lib" if sys.platform == "win32" else f"lib{name}.a"
                     (archives / filename).touch()
                 core_archive = "duckdb_static.lib" if sys.platform == "win32" else "libduckdb_static.a"
                 extra_flags = [
                     f"-DPREBUILT_BINARY={archives / core_archive}",
-                    "-DPREBUILT_EXTENSIONS=test;tpcds",
+                    "-DPREBUILT_EXTENSIONS=test;autocomplete",
                 ]
             result = subprocess.run(
                 [
@@ -116,8 +116,8 @@ class ExtensionLinkageTest(unittest.TestCase):
                     "-G",
                     "Ninja",
                     f"-DCMAKE_BUILD_TYPE={build_type}",
-                    "-DBUILD_EXTENSIONS=tpcds",
-                    "-DSTATICALLY_LINK_EXTENSIONS=core_functions;tpcds;test",
+                    "-DBUILD_EXTENSIONS=autocomplete",
+                    "-DSTATICALLY_LINK_EXTENSIONS=core_functions;autocomplete;test",
                     f"-DEXTENSION_STATIC_BUILD={int(static_build)}",
                     f"-DWASM_LOADABLE_EXTENSIONS={int(wasm_source_build)}",
                     f"-DENABLE_SANITIZER={int(sanitized)}",
@@ -160,12 +160,12 @@ class ExtensionLinkageTest(unittest.TestCase):
                     if fragment["role"] == "libraries"
                 )
 
-            tpcds_libraries = libraries("tpcds_loadable_extension")
-            self.assertIn("tpcds_extension", tpcds_libraries)
-            self.assertEqual("duckdb_static" in tpcds_libraries, static_build, tpcds_libraries)
+            autocomplete_libraries = libraries("autocomplete_loadable_extension")
+            self.assertIn("autocomplete_extension", autocomplete_libraries)
+            self.assertEqual("duckdb_static" in autocomplete_libraries, static_build, autocomplete_libraries)
             test_libraries = libraries("test_loadable_extension")
             self.assertEqual("duckdb_static" in test_libraries, static_build, test_libraries)
-            for extension in ("core_functions_extension", "tpcds_extension"):
+            for extension in ("core_functions_extension", "autocomplete_extension"):
                 self.assertEqual(extension in test_libraries, static_build, test_libraries)
             test_archive = targets["test_extension"]["artifacts"][0]["path"].replace("\\", "/")
             self.assertEqual(test_libraries.replace("\\", "/").count(test_archive), 1, test_libraries)
@@ -173,7 +173,7 @@ class ExtensionLinkageTest(unittest.TestCase):
                 linked = libraries(name)
                 if sys.platform == "win32":
                     self.assertIn("duckdb_static", linked, f"{name}: {linked}")
-                    for extension in ("core_functions_extension", "tpcds_extension"):
+                    for extension in ("core_functions_extension", "autocomplete_extension"):
                         self.assertIn(extension, linked, f"{name}: {linked}")
                     self.assertNotIn("tools/shell/duckdb.lib", linked.replace("\\", "/"), f"{name}: {linked}")
                 elif name == "duckdb_tests_loadable_extension":
@@ -188,11 +188,11 @@ class ExtensionLinkageTest(unittest.TestCase):
                 linked = libraries("shell").replace("\\", "/")
                 shared_library = targets["duckdb"]["artifacts"][0]["path"].replace("\\", "/")
                 self.assertIn(shared_library, linked)
-                for archive in ("duckdb_static", "core_functions_extension", "tpcds_extension", "test_extension"):
+                for archive in ("duckdb_static", "core_functions_extension", "autocomplete_extension", "test_extension"):
                     self.assertNotIn(archive, linked)
 
             self.assertIn("test_loadable_extension", dependencies("duckdb_local_extension_repo"))
-            self.assertIn("tpcds_loadable_extension", dependencies("duckdb_local_extension_repo"))
+            self.assertIn("autocomplete_loadable_extension", dependencies("duckdb_local_extension_repo"))
             if prebuilt:
                 self.assertEqual(targets["duckdb_re2"]["type"], "STATIC_LIBRARY")
                 self.assertIn("duckdb_re2", dependencies("test_loadable_extension"))
@@ -209,13 +209,15 @@ class ExtensionLinkageTest(unittest.TestCase):
                 )
                 for name in ("shell", "test_loadable_extension"):
                     linked = libraries(name).replace("\\", "/")
-                    self.assertLess(linked.index(test_prebuilt_archive), linked.index("test_helpers"), linked)
+                    # one-pass linkers need the helpers after the prebuilt archive; the wrapper archive pulls them
+                    # in earlier as well
+                    self.assertLess(linked.index(test_prebuilt_archive), linked.rindex("test_helpers"), linked)
                     if (
                         name == "shell"
                         or (name == "test_loadable_extension" and static_build)
                         or sys.platform == "win32"
                     ):
-                        self.assertLess(linked.index("test_helpers"), linked.rindex("duckdb_static"), linked)
+                        self.assertLess(linked.rindex("test_helpers"), linked.rindex("duckdb_static"), linked)
             if sanitized and not thread_sanitizer and (force_assert or force_debug or build_type == "Debug"):
                 for name in ("test_extension", "shell"):
                     compile_flags = " ".join(
@@ -225,7 +227,7 @@ class ExtensionLinkageTest(unittest.TestCase):
                     )
                     self.assertIn("-fsanitize=address", compile_flags, name)
             # Static consumers still need the core archive after their extension archives.
-            for name, extension in (("shell", "tpcds"), ("static_link_smoke", "parquet")):
+            for name, extension in (("shell", "autocomplete"), ("static_link_smoke", "parquet")):
                 if name == "shell" and shared_shell:
                     continue
                 linked = libraries(name)
