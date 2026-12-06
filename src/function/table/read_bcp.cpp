@@ -1907,7 +1907,8 @@ double SniffTextBits(const_data_ptr_t data, idx_t length) {
 	idx_t ascii_units = 0;
 	if (IsUTF16Text(data, utf16_length, ascii_units)) {
 		// a UTF-16 code unit of an ASCII character has a zero high byte
-		auto utf16_bits = 8.0 * double(ascii_units) + 1.0 * double(utf16_length / 2 - ascii_units);
+		idx_t non_ascii_units = utf16_length / 2 - ascii_units;
+		auto utf16_bits = 8.0 * double(ascii_units) + double(non_ascii_units);
 		if (!is_utf8 || utf16_bits > double(utf8_length)) {
 			return utf16_bits;
 		}

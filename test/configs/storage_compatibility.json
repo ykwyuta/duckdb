@@ -64,6 +64,12 @@
       ]
     },
     {
+      "reason": "Views over read_bcp cannot be bound by older versions, which do not have the function.",
+      "paths": [
+        "test/sql/copy/bcp/read_bcp_format_file.test"
+      ]
+    },
+    {
       "reason": "Stringification too slow",
       "paths": [
         "test/sql/types/bignum/test_bignum_sum.test"
