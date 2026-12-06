@@ -1,3 +1,5 @@
+# Builds the DuckDB CLI and shared library for Linux and Windows x64, with the bcp
+# reader and the web UI (https://github.com/ykwyuta/duckdb-web) linked in.
 name: Build x64 (Linux / Windows)
 on:
   workflow_dispatch:
@@ -15,6 +17,9 @@ concurrency:
   group: build-x64-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  WEB_EXTENSION_CONFIG: .github/config/extensions/web.cmake
+
 jobs:
   linux-x64:
     name: Linux (x64)
@@ -24,24 +29,41 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Resolve the pinned duckdb-web revision
+        id: web
+        shell: bash
+        run: echo "ref=$(sed -n 's/.*GIT_TAG \([0-9a-f]*\).*/\1/p' "$WEB_EXTENSION_CONFIG")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ykwyuta/duckdb-web
+          ref: ${{ steps.web.outputs.ref }}
+          path: duckdb-web
+
       - name: Install build tools
         run: |
           sudo apt-get update -y -qq
           sudo apt-get install -y -qq ninja-build
 
       - name: Build
-        run: make release
+        run: |
+          export DUCKDB_WEB_DIRECTORY="$GITHUB_WORKSPACE/duckdb-web"
+          make release EXTENSION_CONFIGS="$GITHUB_WORKSPACE/$WEB_EXTENSION_CONFIG"
 
       - name: Test
         run: |
           build/release/duckdb -c "PRAGMA platform; PRAGMA version;"
-          build/release/test/unittest "test/sql/copy/bcp/*"
+          build/release/duckdb -c "SELECT extension_name, install_mode FROM duckdb_extensions() WHERE extension_name IN ('web', 'autocomplete')"
+          ./build/release/test/run "test/sql/copy/bcp/*" "*web.test"
+          python3 duckdb-web/scripts/e2e_test.py build/release/duckdb
 
       - name: Package
         run: |
           mkdir -p artifact
           cp build/release/duckdb build/release/src/libduckdb.so src/include/duckdb.h artifact/
-          cd artifact && zip ../duckdb-linux-amd64.zip *
+          cp LICENSE artifact/LICENSE
+          cp duckdb-web/LICENSE artifact/LICENSE-duckdb-web
+          cd artifact && zip ../duckdb-linux-amd64.zip ./*
 
       - uses: actions/upload-artifact@v7
         with:
@@ -54,25 +76,42 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Resolve the pinned duckdb-web revision
+        id: web
+        shell: bash
+        run: echo "ref=$(sed -n 's/.*GIT_TAG \([0-9a-f]*\).*/\1/p' "$WEB_EXTENSION_CONFIG")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ykwyuta/duckdb-web
+          ref: ${{ steps.web.outputs.ref }}
+          path: duckdb-web
+
       - name: Build
         shell: bash
         run: |
-          cmake -S . -B build/release -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+          export DUCKDB_WEB_DIRECTORY="$(pwd -W)/duckdb-web"
+          cmake -S . -B build/release -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release \
+            -DDUCKDB_EXTENSION_CONFIGS="$(pwd -W)/$WEB_EXTENSION_CONFIG"
           cmake --build build/release --config Release --parallel
 
       - name: Test
         shell: bash
         run: |
           build/release/Release/duckdb.exe -c "PRAGMA platform; PRAGMA version;"
+          build/release/Release/duckdb.exe -c "SELECT extension_name, install_mode FROM duckdb_extensions() WHERE extension_name IN ('web', 'autocomplete')"
           # The test runner looks for the shell next to the test directory
           cp build/release/Release/duckdb.exe build/release/duckdb.exe
-          python build/release/test/unittest.py "test/sql/copy/bcp/*"
+          python ./build/release/test/run.py "test/sql/copy/bcp/*" "*web.test"
+          python duckdb-web/scripts/e2e_test.py build/release/Release/duckdb.exe
 
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force artifact | Out-Null
           Copy-Item build/release/Release/duckdb.exe, build/release/src/Release/duckdb.dll, build/release/src/Release/duckdb.lib, src/include/duckdb.h artifact/
+          Copy-Item LICENSE artifact/LICENSE
+          Copy-Item duckdb-web/LICENSE artifact/LICENSE-duckdb-web
           Compress-Archive -Path artifact/* -DestinationPath duckdb-windows-amd64.zip
 
       - uses: actions/upload-artifact@v7

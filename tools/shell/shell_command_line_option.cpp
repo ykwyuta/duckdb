@@ -113,6 +113,15 @@ MetadataResult LaunchUI(ShellState &state, const vector<string> &args) {
 	return MetadataResult::SUCCESS;
 }
 
+MetadataResult LaunchWebUI(ShellState &state, const vector<string> &args) {
+	string command = "CALL start_web_ui()";
+	auto rc = state.RunInitialCommand((char *)command.c_str(), true);
+	if (rc != 0) {
+		return MetadataResult::FAIL;
+	}
+	return MetadataResult::SUCCESS;
+}
+
 bool ShellState::ExpandCommandParameters(const string &command, string &result) {
 	result.clear();
 	bool in_string_literal = false;
@@ -409,6 +418,8 @@ static const CommandLineOption command_line_options[] = {
     {"unredacted", 0, "", AllowUnredacted, nullptr, "allow printing unredacted secrets"},
     {"unsigned", 0, "", AllowUnsigned, nullptr, "allow loading of unsigned extensions"},
     {"version", 0, "", nullptr, ShowVersionAndExit, "show DuckDB version"},
+    {"webui", 0, "", nullptr, LaunchWebUI,
+     "launches the open-source web UI with an MCP endpoint (requires the web extension)"},
     {nullptr, 0, nullptr, nullptr, nullptr, nullptr}};
 
 optional_idx FindOption(const char *name) {
