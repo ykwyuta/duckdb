@@ -145,7 +145,7 @@ private extension WideDecimal {
     let groupBase = UInt64(1_000_000_000)
     let groupDigitCount = 9
     var groups = [UInt32]()
-    var start = limbs.firstIndex { $0 != 0 } ?? limbs.endIndex
+    var start = limbs.firstIndex(where: { $0 != 0 }) ?? limbs.endIndex
     while start < limbs.endIndex {
       var remainder = UInt64(0)
       for index in start..<limbs.endIndex {

@@ -1121,7 +1121,7 @@ jobs:
       duckdb_commit: ${{ needs.prepare.outputs.duckdb_commit }}
       duckdb_version: ${{ needs.prepare.outputs.duckdb_version }}
       is_release_build: ${{ fromJson(needs.prepare.outputs.is_release_build) }}
-      runner_macos_arm64: ${{ needs.prepare.outputs.runner_macos_14_arm64 }}
+      runner_macos_arm64: macos-15
       runner_provider: ${{ needs.prepare.outputs.runner_provider }}
 
  windows:
@@ -1295,6 +1295,8 @@ jobs:
     runs-on: ${{ needs.prepare.outputs.runner_linux_x64 }}
     container:
       image: ${{ fromJson(needs.prepare.outputs.images).manylinux_amd64_main }}
+      # ThreadSanitizer re-executes itself with ASLR disabled, which the default seccomp profile forbids
+      options: --security-opt seccomp=unconfined
     env:
       DUCKDB_VERSION: ${{ needs.prepare.outputs.duckdb_version }}
       DUCKDB_COMMIT: ${{ needs.prepare.outputs.duckdb_commit }}
